@@ -103,6 +103,34 @@ def test_signals_are_in_unit_range_and_deterministic(name):
 
 
 @pytest.mark.parametrize("name", ["gradient", "checker", "perlin"])
+def test_signals_are_pure_functions_of_direction(name):
+    """A signal's value at a direction must not depend on what else was sampled.
+
+    This is the invariant the whole projection comparison rests on: equirect and
+    cubemap must sample *the same* continuous field, or the difference between
+    their compression ratios is partly a difference between two different signals.
+
+    It is an easy invariant to break by accident. Normalising fBm output to [0, 1]
+    using the min/max of the incoming batch does exactly that, and nothing else in
+    this suite would notice -- sampling the same grid twice still agrees.
+    """
+    signal = spherical.SIGNALS[name]()
+    eq = projections.equirect_directions(64, 32)
+    cm = projections.cubemap_directions(32)
+    probe = np.array(
+        [[0.3, 0.5, np.sqrt(1 - 0.09 - 0.25)], [0.0, 0.0, 1.0], [-0.6, 0.8, 0.0]]
+    )
+
+    alone = signal(probe)
+    for context in (eq.reshape(-1, 3), cm.reshape(-1, 3)):
+        embedded = signal(np.concatenate([probe, context]))[: len(probe)]
+        assert np.array_equal(embedded, alone), f"{name} depends on its sampling batch"
+
+    # ...and a sub-patch of a grid must match the same patch of the whole grid.
+    assert np.array_equal(signal(eq)[4:8, 10:14], signal(eq[4:8, 10:14]))
+
+
+@pytest.mark.parametrize("name", ["gradient", "checker", "perlin"])
 def test_frame_types_differ_in_high_frequency_content(name):
     """Sanity check that the three content classes are genuinely different."""
     frame = projections.render_equirect(spherical.SIGNALS[name](), 256, 128).astype(float)

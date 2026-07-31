@@ -34,7 +34,7 @@ what it means. Two companions:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m pytest tests -q          # 190 tests, ~3s
+.venv/bin/python -m pytest tests -q          # 197 tests, ~3s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
 .venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
 ```
@@ -66,7 +66,7 @@ codec360/
     generic.py               zlib/bz2/lzma sanity floor
 scripts/run_report.py    Step 4: everything, end to end
 scripts/make_figures.py  the figures in the docs, all from real runs
-tests/                   190 tests
+tests/                   197 tests
 docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
@@ -113,12 +113,12 @@ actually assume — not a smaller pixel count.
 | gradient | cubemap | 4.18x | 1.914 | TRANSFORM | YES |
 | checker | equirect | 7.96x | 1.005 | BYPASS | YES |
 | checker | cubemap | 7.95x | 1.006 | BYPASS | YES |
-| perlin | equirect | 1.84x | 4.350 | TRANSFORM | YES |
-| perlin | cubemap | 1.72x | 4.652 | TRANSFORM | YES |
-| 48-frame sequence, intra | equirect | 1.84x | 4.342 | TRANSFORM | YES |
-| 48-frame sequence, differenced | equirect | **57.72x** | 0.139 | TRANSFORM | YES |
+| perlin | equirect | 1.86x | 4.296 | TRANSFORM | YES |
+| perlin | cubemap | 1.74x | 4.586 | TRANSFORM | YES |
+| 48-frame sequence, intra | equirect | 1.87x | 4.289 | TRANSFORM | YES |
+| 48-frame sequence, differenced | equirect | **58.18x** | 0.138 | TRANSFORM | YES |
 
-Temporal differencing is worth **31.3x** over coding every frame intra on
+Temporal differencing is worth **31.2x** over coding every frame intra on
 60fps-style content. The range coder lands within 1.2% of its own model's entropy
 bound, so the remaining rate is in the model, not the coder.
 
@@ -135,14 +135,14 @@ smallest.
 **A block-skip flag is not optional on 60fps content.** Most blocks of a temporal
 residual are identically zero; without a per-block significance flag the coder
 pays a fraction of a bit for each of the 64 zero coefficients inside every one of
-them. Measured by stubbing the flag out, it is worth **1.46x** on the 48-frame
-sequence (39.5x → 57.7x) and 1.18x on a smaller 12-frame case at 128x64 (10.2x →
-12.0x), both verified bit-exact either way. Without it the codec loses to plain
-LZMA by a wide margin (39.5x vs 61.3x); with it the gap narrows to 57.7x vs
-61.3x.
+them. Measured by stubbing the flag out, it is worth **1.47x** on the 48-frame
+sequence (39.6x → 58.2x) and 1.18x on a smaller 12-frame case at 128x64 (10.3x →
+12.2x), both verified bit-exact either way. Without it the codec loses to plain
+LZMA by a wide margin (39.6x vs 61.7x); with it the gap narrows to 58.2x vs
+61.7x.
 
 **Generic compressors beat this codec on the synthetic content.** LZMA on raw
-frames gets 61.3x on the sequence against our 57.7x, and on single frames the gap
+frames gets 61.7x on the sequence against our 58.2x, and on single frames the gap
 is far wider: 17.1x vs 4.7x on the gradient and 1506x vs 8.0x on the
 checkerboard. This is reported rather than buried because it says two useful
 things:
@@ -156,11 +156,29 @@ things:
   the translating object, which is exactly the job the temporal stage currently
   stubs out. That gap quantifies what motion compensation is worth here.
 
-ffmpeg was not installed on the development machine, so the FFV1 / lossless-AV1 /
-lossless-HEVC comparisons report themselves as unavailable with a reason and
-everything else still runs. Install ffmpeg (`sudo apt install ffmpeg`) and rerun
-to fill them in — the code path is written and exercised, including a check that
-decodes the output back and verifies the "lossless" encoder really was lossless.
+**External lossless baselines** (ffmpeg 8.0, 48-frame sequence). Every one is
+verified by decoding the output back and comparing bytes, not by trusting the
+encoder's flag:
+
+| encoder | ratio | verified lossless |
+|---|---|---|
+| FFV1 | 2.39x | yes |
+| AV1 (libaom, `lossless=1`) | **73.34x** | yes |
+| HEVC (x265, `lossless=1`) | 57.73x | yes |
+| codec-360 master path | 58.18x | yes (bit-exact assertion) |
+
+Lossless AV1 beats everything here, including LZMA. That is the motion-compensation
+point again and in the strongest available form: libaom has real inter prediction
+and our temporal stage is a first-order difference, so on a sequence whose only
+change is a *translating* object AV1 predicts what we cannot. It is the clearest
+quantification in this report of what the MC stub is worth.
+
+That verification step earned its place. ffmpeg 8.0 accepts libaom's top-level
+`-lossless 1`, discards it with only an info-level message, and silently encodes at
+the default CRF 32; the baseline reported **12.9x under a "lossless AV1" label for
+what was actually a lossy encode**, against 6.0x for the genuine one. The decode-back
+check is what caught it, and a test now pins all three encoders. If ffmpeg is absent
+each comparison reports itself unavailable with a reason and everything else runs.
 
 ### 3. Bounded-error proxy path — the rotation does **not** beat the baseline here
 
@@ -170,7 +188,7 @@ matched side-info budget, on 360 pixel blocks:
 | frame type | 4-bit rotated | 4-bit naive | rotation gain |
 |---|---|---|---|
 | gradient | 65.15 dB | 65.16 dB | −0.01 dB |
-| perlin | 47.34 dB | 48.71 dB | −1.37 dB |
+| perlin | 47.67 dB | 49.04 dB | −1.36 dB |
 | checker | 28.21 dB | **exact** | −∞ |
 
 The checkerboard case is the sharpest: a 2-valued block's min/max range
@@ -182,7 +200,7 @@ quantization is lossless and the rotation strictly destroys that.
 The quantizer step is set by the **span** of what it must cover (dashed lines).
 On a spiky vector the rotation collapses that span — two spikes get smeared
 across all 64 coefficients — and error drops. On a real pixel block there are no
-spikes to smear, so the rotation only *widens* the span, from 28.0 to 35.0, and
+spikes to smear, so the rotation only *widens* the span, from 27.0 to 34.0, and
 error rises. Same operation, opposite outcome.
 
 **Why, in one number.** For a uniform quantizer whose range comes from a block's

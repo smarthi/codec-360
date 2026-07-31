@@ -5,13 +5,15 @@
 
 Sections produced, in order:
 
-1. Sampling density: equirect vs cubemap, from exact per-pixel solid angles.
-2. Lossless master path: compression ratio per frame type, every one verified
+1. Synthetic harness: three content classes x two projections x two resolutions,
+   plus the signal-purity and temporal-redundancy checks the rest relies on.
+2. Sampling density: equirect vs cubemap, from exact per-pixel solid angles.
+3. Lossless master path: compression ratio per frame type, every one verified
    bit-exact, with coding-mode decisions and external/generic baselines.
-3. Bounded-error proxy path: (compression ratio, error) pairs at each bit-width,
+4. Bounded-error proxy path: (compression ratio, error) pairs at each bit-width,
    rotated vs naive, on all three frame types, plus the incoherence sweep that
    explains the result.
-4. Crossover summary: the smallest bit-width reaching "visually lossless".
+5. Crossover summary: the smallest bit-width reaching "visually lossless".
 
 Plots land in the output directory as PNG. Nothing here is interactive and no
 network access is needed.
@@ -57,8 +59,75 @@ def sub(title: str) -> None:
 # Section 1: sampling density
 # --------------------------------------------------------------------------
 
+def section_harness(equirect_size, cubemap_face) -> None:
+    """Step 1: show the generator producing every frame type at two resolutions."""
+    rule("1. SYNTHETIC HARNESS: three content classes, two projections, two resolutions")
+
+    w, h = equirect_size
+    scales = ((w // 2, h // 2, cubemap_face // 2), (w, h, cubemap_face))
+
+    print()
+    print("  Both projections sample the same continuous spherical field at their own pixel")
+    print("  centres -- neither is resampled out of the other, so a comparison between them")
+    print("  is not contaminated by an intermediate interpolation.")
+    print()
+    header = (
+        f"  {'frame type':10s} {'projection':10s} {'shape':>12s} {'samples':>9s} "
+        f"{'mean':>7s} {'std':>7s} {'roughness':>10s}"
+    )
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+
+    for name in FRAME_TYPES:
+        signal = spherical.SIGNALS[name]()
+        for ew, eh, face in scales:
+            for proj, frame in (
+                ("equirect", projections.render_equirect(signal, ew, eh)),
+                ("cubemap", projections.faces_to_grid(projections.render_cubemap(signal, face))),
+            ):
+                f = frame.astype(np.float64)
+                roughness = float(np.mean(np.abs(np.diff(f, axis=1))))
+                print(
+                    f"  {name:10s} {proj:10s} {str(frame.shape):>12s} {frame.size:>9d} "
+                    f"{f.mean():7.1f} {f.std():7.1f} {roughness:10.2f}"
+                )
+
+    # The purity claim above is cheap to state and easy to break, so measure it.
+    probe = np.array([[0.3, 0.5, np.sqrt(1 - 0.09 - 0.25)], [0.0, 0.0, 1.0]])
+    eq_dirs = projections.equirect_directions(w, h).reshape(-1, 3)
+    cm_dirs = projections.cubemap_directions(cubemap_face).reshape(-1, 3)
+    worst = 0.0
+    for name in FRAME_TYPES:
+        signal = spherical.SIGNALS[name]()
+        alone = signal(probe)
+        for context in (eq_dirs, cm_dirs):
+            embedded = signal(np.concatenate([probe, context]))[: len(probe)]
+            worst = max(worst, float(np.max(np.abs(embedded - alone))))
+    print()
+    print(
+        f"  Signal purity check: max |value(direction) - value(direction in a batch)| ="
+        f" {worst:.3g}"
+    )
+    print("  across both projections and all three content classes -- i.e. the signals really")
+    print("  are functions of direction alone, not of the grid they happen to be sampled on.")
+
+    seq_spec = sequence.SequenceSpec(n_frames=8, equirect_size=(w // 2, h // 2))
+    frames = sequence.generate_equirect_sequence(seq_spec).astype(np.int64)
+    diffs = np.diff(frames, axis=0)
+    print()
+    print(
+        f"  Temporal structure ({seq_spec.n_frames} frames, static background + moving object):"
+        f" {100 * np.count_nonzero(diffs) / diffs.size:.1f}% of"
+    )
+    print(
+        f"  inter-frame samples change at all, peak |delta| = {np.abs(diffs).max()}."
+        " That near-static majority is"
+    )
+    print("  what the master path's differencing stage and block-skip flag exist to exploit.")
+
+
 def section_sampling_density(out_dir: Path, equirect_size, cubemap_face) -> None:
-    rule("1. SAMPLING DENSITY: equirectangular vs cubemap")
+    rule("2. SAMPLING DENSITY: equirectangular vs cubemap")
     report = projections.sampling_density_report(
         equirect_size=equirect_size, cubemap_face=cubemap_face
     )
@@ -135,7 +204,7 @@ def section_sampling_density(out_dir: Path, equirect_size, cubemap_face) -> None
 # --------------------------------------------------------------------------
 
 def section_lossless(out_dir: Path, spec: sequence.SequenceSpec, equirect_size, cubemap_face):
-    rule("2. LOSSLESS MASTER PATH (must be bit-exact, no exceptions)")
+    rule("3. LOSSLESS MASTER PATH (must be bit-exact, no exceptions)")
 
     w, h = equirect_size
     rows = []
@@ -251,7 +320,7 @@ def section_lossless(out_dir: Path, spec: sequence.SequenceSpec, equirect_size, 
 # --------------------------------------------------------------------------
 
 def section_proxy(out_dir: Path, equirect_size, bit_widths, range_modes):
-    rule("3. BOUNDED-ERROR PROXY PATH (rotated vs naive, matched bit budget)")
+    rule("4. BOUNDED-ERROR PROXY PATH (rotated vs naive, matched bit budget)")
     w, h = equirect_size
     weights = projections.equirect_pixel_solid_angle(w, h)
 
@@ -474,7 +543,7 @@ def _section_incoherence(out_dir: Path, bit_widths) -> None:
 # --------------------------------------------------------------------------
 
 def section_crossover(all_results, range_modes) -> None:
-    rule(f"4. CROSSOVER: smallest bit-width reaching {VISUALLY_LOSSLESS_DB:.0f} dB")
+    rule(f"5. CROSSOVER: smallest bit-width reaching {VISUALLY_LOSSLESS_DB:.0f} dB")
     print()
     print("  'Visually lossless' below means PSNR >= 40 dB, the conventional 8-bit rule of")
     print("  thumb. It is a rule of thumb: PSNR models no perceptual masking, and for headset")
@@ -566,6 +635,7 @@ def main() -> int:
           f"{n_frames} frames @ {spec.fps}fps")
     print(f"  output directory: {out_dir.resolve()}")
 
+    section_harness(equirect_size, cubemap_face)
     section_sampling_density(out_dir, equirect_size, cubemap_face)
     section_lossless(out_dir, spec, equirect_size, cubemap_face)
     proxy_results = section_proxy(out_dir, equirect_size, bit_widths, range_modes)

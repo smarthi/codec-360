@@ -53,6 +53,12 @@ The resampling helpers (`equirect_to_cubemap`, `cubemap_to_equirect`) exist for
 the real-footage case where only a pre-stitched equirect master is available, and
 are not used by the synthetic harness.
 
+**This only works if the callable is genuinely pure in its argument.** A signal
+whose value at a direction depends on what *else* was sampled in the same call is
+not one field sampled two ways, it is two fields — and the whole argument above
+collapses. That is not a hypothetical: the Perlin signal had exactly this defect
+(§5.5). The invariant is now asserted in the tests and printed in the report.
+
 ### 1.3 Perlin noise is evaluated in 3D on the direction vector
 
 **Over:** 2D noise in equirect coordinates, which is cheaper.
@@ -96,7 +102,7 @@ sphere, so blocks straddling an internal seam see a discontinuity that does not
 exist in the scene. Production codecs pad face borders with reprojected
 neighbours. Not doing so is visible in the results — the cubemap column runs
 consistently behind equirect in the ratio table (4.18× versus 4.69× on the
-gradient, 1.72× versus 1.84× on Perlin). Part of that gap is the seams and part
+gradient, 1.74× versus 1.86× on Perlin). Part of that gap is the seams and part
 is the 21.6% larger sample count; the experiment as built does not separate them.
 
 ---
@@ -158,8 +164,8 @@ worst exactly where equirect is already worst. And any sub-pixel interpolation
 filter must be specified to the bit and computed identically on both sides, or
 the master path silently stops being lossless.
 
-**What it is worth:** differencing alone buys **31.3×** over intra coding
-(57.72× versus 1.84× on the 48-frame sequence). Separately, LZMA on raw frames
+**What it is worth:** differencing alone buys **31.2×** over intra coding
+(58.18× versus 1.87× on the 48-frame sequence). Separately, LZMA on raw frames
 reaches 61.28× — beating this codec — and its unbounded string matching is acting
 as a crude motion-compensated predictor on the translating object. That gap is a
 direct estimate of what real motion compensation is worth here, which is why the
@@ -227,7 +233,7 @@ emit no coefficient symbols.
 | content | flags off | flags on | gain |
 |---|---|---|---|
 | 12 frames, 128×64 | 10.17× | 12.00× | 1.18× |
-| 48 frames, 512×256 | 39.49× | **57.72×** | **1.46×** |
+| 48 frames, 512×256 | 39.64× | **58.18×** | **1.47×** |
 
 Both variants verified bit-exact, so this is a pure rate win.
 
@@ -241,7 +247,7 @@ blocks of a temporal residual are *identically* zero, and without the flag the
 coder pays a fraction of a bit for each of the 64 zero coefficients in every one
 of them. LZ77 gets the same redundancy for free by matching whole repeated
 frames. Without the flag this codec loses to plain LZMA (39.49× against 61.28×)
-by a wide margin; with it the gap narrows to 57.72× against 61.28×. A block codec
+by a wide margin; with it the gap narrows to 58.18× against 61.72×. A block codec
 with no skip mechanism is not competitive on static content at all.
 
 ### 3.10 Three coding modes with a size race
@@ -454,6 +460,43 @@ the finding rather than the wish.
 performance forecast. The harness is for verifying correctness and comparing
 codec variants against each other.
 
+### 5.5 The Perlin signal was not a function of direction
+
+`fbm_sphere` normalised its output to [0, 1] using the min and max **of the batch
+of directions it was handed**. That makes the "signal" a function of the sampling
+grid, not of the sphere: the same direction evaluated alone, inside an equirect
+grid, and inside a cubemap grid returned 0.5000, 0.5159, and 0.5144.
+
+This contradicted the premise of §1.2 directly. Equirect and cubemap were not
+sampling one continuous field at their own pixel centres; they were sampling two
+fields differing by an affine rescaling, so every equirect-versus-cubemap number
+was measuring that rescaling as well as the projection.
+
+**Fix:** the affine map is now calibrated once per parameter set against a fixed
+128k-point Fibonacci-sphere probe and cached (`_fbm_normalisation`). The probe is
+deliberately neither an equirect nor a cubemap grid, so the calibration does not
+privilege either projection. A 2% margin keeps the finite probe from clipping
+real samples — measured clipping is 0.0000% on both projections at report sizes,
+with ~96% of the [0, 1] range still used.
+
+**What it changed:** Perlin ratios moved by about 1% (equirect 1.84× → 1.86×,
+sequence 57.72× → 58.18×) and Perlin proxy PSNRs by ~0.3 dB. No conclusion moved.
+The value is that the projection comparison now measures what it claims to.
+
+**Why nothing caught it:** the existing determinism test sampled the *same* grid
+twice and agreed. `test_signals_are_pure_functions_of_direction` now evaluates
+fixed probe directions alone and embedded in each projection's grid and demands
+exact equality — the report prints the same check, currently 0.
+
+### 5.6 The "lossless AV1" baseline was lossy
+
+Covered in §6.1: ffmpeg silently discarded `-lossless 1` and encoded at CRF 32,
+so a lossy encode was reported at 12.9× under a lossless label. Caught by the
+decode-back verification rather than by reading the flag. Two of these bugs
+(§5.1, §5.5) were latent because a test compared something against itself; this
+one was latent because nobody ran the code path at all — the numbers had only
+ever been produced on a machine without ffmpeg.
+
 ---
 
 ## 6. Known caveats and open items
@@ -484,11 +527,22 @@ the whole sphere. WS-PSNR is reported alongside everything because plain PSNR on
 an equirect frame over-weights the poles by up to 163×; on these frames it runs
 0.3–1.3 dB below plain PSNR.
 
-**ffmpeg was not installed on the development machine,** so the FFV1 /
-lossless-AV1 / lossless-HEVC comparisons report themselves unavailable with a
-reason and everything else still runs. The code path is written and exercised,
-including a check that decodes the output back and verifies the "lossless"
-encoder really was lossless. `sudo apt install ffmpeg` and rerun to fill them in.
+**Verify the encoder, do not trust its flag.** The external baselines decode
+their own output back and compare bytes before reporting a ratio. This was
+originally defensive; it turned out to be load-bearing. ffmpeg 8.0 accepts
+libaom's top-level `-lossless 1`, drops it with only an info-level "Codec
+AVOption lossless has not been used for any stream", and encodes at the default
+CRF 32 instead — so the "lossless AV1" baseline was a *lossy* encode reporting
+12.9× where the genuine one gets 6.0×, an overstatement of more than 2× in the
+direction that flatters the baseline. The fix is `-aom-params lossless=1`, which
+routes through libaom's private options; a test now asserts all three encoders
+survive the decode-back check, and a failed verification disqualifies the ratio
+rather than merely annotating it.
+
+The lesson generalises past this one flag: an encoder that silently ignores an
+option it does not recognise will happily produce a number, and a number under
+the wrong label is worse than a missing one. If ffmpeg is absent, each comparison
+reports itself unavailable with a reason and everything else still runs.
 
 ### 6.2 Improvements the measurements point at
 
@@ -499,7 +553,7 @@ Ordered by expected value, each with the evidence that suggests it.
    coder. The WHT was chosen for structural symmetry with the proxy path (§3.1),
    not for compaction, and it is the most likely single source of gain.
 2. **Motion compensation.** LZMA's string matching already beats the temporal
-   stage on the translating object (61.28× versus 57.72×), which puts a floor on
+   stage on the translating object (61.72× versus 58.18×), which puts a floor on
    what a real predictor is worth. The `MotionModel` interface is in place.
 3. **A finer context model.** Contexts cost zero bits (§3.8), so adding
    neighbour-magnitude or significance context is free in rate. Currently only

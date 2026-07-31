@@ -150,10 +150,38 @@ def test_ffmpeg_baselines_stub_out_cleanly_when_unavailable():
 
 
 @pytest.mark.skipif(not ffmpeg_available(), reason="ffmpeg binary not installed")
-def test_ffmpeg_ffv1_is_verified_lossless():
+@pytest.mark.parametrize(
+    "encoder", ("FFV1", "AV1 (libaom, lossless)", "HEVC (x265, lossless)")
+)
+def test_ffmpeg_lossless_encoders_are_actually_lossless(encoder):
+    """Every encoder we *call* lossless must survive a decode-back check.
+
+    Not a formality. ffmpeg 8.0 accepts libaom's top-level ``-lossless 1`` and
+    then silently discards it, falling back to CRF 32; the baseline reported a
+    ~2x inflated ratio under a "lossless AV1" label until this test existed.
+    A flag named lossless is not evidence of losslessness.
+    """
     frames = sequence.generate_equirect_sequence(
         sequence.SequenceSpec(n_frames=4, equirect_size=(64, 32))
     )
-    (result,) = ffmpeg_baselines(frames, encoders=("FFV1",), verify=True)
-    if result.available:
-        assert result.lossless_verified is True
+    (result,) = ffmpeg_baselines(frames, encoders=(encoder,), verify=True)
+    if not result.available:
+        pytest.skip(f"{encoder} unavailable in this ffmpeg build: {result.reason}")
+    assert result.lossless_verified is True, str(result)
+    assert result.usable_as_lossless_baseline
+
+
+def test_a_lossy_encode_is_not_offered_as_a_lossless_baseline():
+    """A failed verification must disqualify the ratio, not just annotate it."""
+    from codec360.baselines.ffmpeg_baseline import FFmpegResult
+
+    lossy = FFmpegResult("bogus", available=True, raw_bytes=1000, compressed_bytes=10,
+                         lossless_verified=False)
+    assert not lossy.usable_as_lossless_baseline
+    assert "NOT LOSSLESS" in str(lossy)
+    assert "not\ncomparable" in str(lossy) or "not comparable" in str(lossy)
+
+    good = FFmpegResult("fine", available=True, raw_bytes=1000, compressed_bytes=500,
+                        lossless_verified=True)
+    assert good.usable_as_lossless_baseline
+    assert "2.00x" in str(good)

@@ -11,6 +11,8 @@ is reproducible bit-for-bit from a seed alone.
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import numpy as np
 
 __all__ = ["Perlin3D", "fbm_sphere"]
@@ -78,23 +80,15 @@ def _lerp(a: np.ndarray, b: np.ndarray, t: np.ndarray) -> np.ndarray:
     return a + t * (b - a)
 
 
-def fbm_sphere(
+def _fbm_raw(
     directions: np.ndarray,
-    *,
-    seed: int = 0,
-    base_frequency: float = 3.0,
-    octaves: int = 5,
-    lacunarity: float = 2.0,
-    gain: float = 0.5,
+    seed: int,
+    base_frequency: float,
+    octaves: int,
+    lacunarity: float,
+    gain: float,
 ) -> np.ndarray:
-    """Fractional Brownian motion sampled at unit vectors, normalised to [0, 1].
-
-    ``directions`` has shape (..., 3) and is assumed (but not required) to be
-    unit length. Sampling 3D noise at radius 1 means neighbouring directions map
-    to neighbouring lattice points, so the result is continuous everywhere on
-    the sphere including across the equirectangular seam.
-    """
-    directions = np.asarray(directions, dtype=np.float64)
+    """Un-normalised fBm sum, in roughly [-0.87, 0.87]. Pure in ``directions``."""
     noise = Perlin3D(seed)
 
     total = np.zeros(directions.shape[:-1], dtype=np.float64)
@@ -112,8 +106,80 @@ def fbm_sphere(
         amplitude *= gain
         frequency *= lacunarity
 
-    total /= norm  # now in roughly [-0.87, 0.87]
-    lo, hi = total.min(), total.max()
+    return total / norm
+
+
+def _fibonacci_sphere(n: int) -> np.ndarray:
+    """``n`` quasi-uniformly spread unit vectors, shape (n, 3).
+
+    Used only to calibrate the normalisation below. It is deliberately *not* an
+    equirect or cubemap grid: the calibration must not privilege either
+    projection's sampling pattern, or the normalisation would smuggle the very
+    projection dependence it exists to remove.
+    """
+    i = np.arange(n, dtype=np.float64) + 0.5
+    z = 1.0 - 2.0 * i / n
+    r = np.sqrt(np.maximum(1.0 - z * z, 0.0))
+    phi = i * np.pi * (1.0 + np.sqrt(5.0))   # golden-angle increment
+    return np.stack([r * np.cos(phi), r * np.sin(phi), z], axis=-1)
+
+
+@lru_cache(maxsize=None)
+def _fbm_normalisation(
+    seed: int,
+    base_frequency: float,
+    octaves: int,
+    lacunarity: float,
+    gain: float,
+    probe: int = 1 << 17,
+    margin: float = 0.02,
+) -> tuple[float, float]:
+    """Fixed ``(lo, hi)`` for mapping this fBm field onto [0, 1].
+
+    Calibrated once per parameter set against a fixed dense probe of the sphere
+    and cached, so the affine map is a property of the *field* rather than of
+    whatever batch of directions a caller happens to pass.
+
+    That distinction is load-bearing. Normalising by the min/max of the incoming
+    batch -- the obvious implementation -- makes the "signal" a function of the
+    sampling grid, so an equirect render and a cubemap render of nominally the
+    same field differ by an affine rescaling. Every projection comparison
+    downstream would then be measuring that rescaling as well as the projection,
+    which is exactly the contamination :mod:`codec360.spherical` claims to avoid.
+
+    ``margin`` widens the calibrated interval slightly, since a finite probe will
+    miss the field's true extrema and anything outside the interval gets clipped.
+    """
+    raw = _fbm_raw(_fibonacci_sphere(probe), seed, base_frequency, octaves, lacunarity, gain)
+    lo, hi = float(raw.min()), float(raw.max())
+    pad = margin * (hi - lo)
+    return lo - pad, hi + pad
+
+
+def fbm_sphere(
+    directions: np.ndarray,
+    *,
+    seed: int = 0,
+    base_frequency: float = 3.0,
+    octaves: int = 5,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+) -> np.ndarray:
+    """Fractional Brownian motion sampled at unit vectors, normalised to [0, 1].
+
+    ``directions`` has shape (..., 3) and is assumed (but not required) to be
+    unit length. Sampling 3D noise at radius 1 means neighbouring directions map
+    to neighbouring lattice points, so the result is continuous everywhere on
+    the sphere including across the equirectangular seam.
+
+    The result is a pure function of each direction: sampling one direction alone,
+    as part of an equirect grid, or as part of a cubemap grid all give the same
+    value. See :func:`_fbm_normalisation` for why that takes deliberate effort.
+    """
+    directions = np.asarray(directions, dtype=np.float64)
+    total = _fbm_raw(directions, seed, base_frequency, octaves, lacunarity, gain)
+
+    lo, hi = _fbm_normalisation(seed, base_frequency, octaves, lacunarity, gain)
     if hi - lo < 1e-12:
         return np.full_like(total, 0.5)
-    return (total - lo) / (hi - lo)
+    return np.clip((total - lo) / (hi - lo), 0.0, 1.0)

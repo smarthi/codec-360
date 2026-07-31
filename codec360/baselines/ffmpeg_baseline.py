@@ -48,12 +48,27 @@ class FFmpegResult:
             return None
         return self.raw_bytes / self.compressed_bytes
 
+    @property
+    def usable_as_lossless_baseline(self) -> bool:
+        """Whether this ratio may be compared against the master path's.
+
+        A ratio from an encode that failed the decode-back check is a *lossy*
+        ratio. Printing it next to verified-lossless numbers invites exactly the
+        wrong comparison -- the lossy encode looks like a spectacular win -- so
+        callers should gate on this rather than on ``available`` alone.
+        """
+        return self.available and self.lossless_verified is True
+
     def __str__(self) -> str:
         if not self.available:
             return f"{self.name}: unavailable ({self.reason})"
-        verdict = {True: "verified lossless", False: "NOT LOSSLESS", None: "unverified"}[
-            self.lossless_verified
-        ]
+        if self.lossless_verified is False:
+            return (
+                f"{self.name}: NOT LOSSLESS -- encode did not survive a decode-back check, "
+                f"so its {self.compression_ratio:.2f}x is a lossy ratio and is not "
+                f"comparable to the master path"
+            )
+        verdict = "verified lossless" if self.lossless_verified else "unverified"
         return f"{self.name}: {self.compression_ratio:.2f}x ({verdict})"
 
 
@@ -78,7 +93,18 @@ _ENCODERS: dict[str, list[str]] = {
     # published analogue to the master path here.
     "FFV1": ["-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1", "-g", "1"],
     # AV1 and HEVC in mathematically lossless mode. Slower, usually tighter.
-    "AV1 (libaom, lossless)": ["-c:v", "libaom-av1", "-lossless", "1", "-cpu-used", "6"],
+    #
+    # libaom's lossless switch must go through -aom-params, not the top-level
+    # `-lossless 1`. On ffmpeg 8.0 the latter is accepted, then dropped with only
+    # an info-level "Codec AVOption lossless has not been used for any stream",
+    # and the encode silently falls back to the default CRF 32 -- i.e. lossy. That
+    # produced a "lossless AV1" baseline reporting 12.9x where the genuinely
+    # lossless encode gets 6.0x, a >2x overstatement in the direction that
+    # flatters the baseline. Verification below is what caught it, which is the
+    # argument for verifying rather than trusting the flag.
+    "AV1 (libaom, lossless)": [
+        "-c:v", "libaom-av1", "-aom-params", "lossless=1", "-cpu-used", "6",
+    ],
     "HEVC (x265, lossless)": ["-c:v", "libx265", "-x265-params", "lossless=1", "-preset", "fast"],
 }
 
