@@ -36,6 +36,7 @@ python3 -m venv .venv
 
 .venv/bin/python -m pytest tests -q          # 190 tests, ~3s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
+.venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
 ```
 
 `run_report.py` takes `--quick` (small, ~3s) or `--full` (1024x512, 60 frames,
@@ -64,7 +65,9 @@ codec360/
     ffmpeg_baseline.py       FFV1 / lossless AV1 / lossless HEVC, stubs out if absent
     generic.py               zlib/bz2/lzma sanity floor
 scripts/run_report.py    Step 4: everything, end to end
+scripts/make_figures.py  the figures in the docs, all from real runs
 tests/                   190 tests
+docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
 DECISIONS.md             design choices, their evidence, known caveats
@@ -87,6 +90,8 @@ precision.
 | sampling non-uniformity (max/min) | **163.0x** | **5.11x** |
 | worst pixel footprint aspect | 163:1 | 1.72:1 |
 | samples vs ideal at matched worst-case density | 1.57x | 1.91x |
+
+![Sampling density](docs/figures/02_sampling_density.png)
 
 Equirect's non-uniformity is `2H/π` — it **doubles every time you double the
 resolution** (40.7x at H=64, 651.9x at H=1024). Cubemap's is bounded by `3√3 ≈
@@ -172,6 +177,14 @@ The checkerboard case is the sharpest: a 2-valued block's min/max range
 reproduces both of its values *exactly* at any bit-width ≥ 2, so naive
 quantization is lossless and the rotation strictly destroys that.
 
+![Why the rotation loses](docs/figures/06_rotation_mechanism.png)
+
+The quantizer step is set by the **span** of what it must cover (dashed lines).
+On a spiky vector the rotation collapses that span — two spikes get smeared
+across all 64 coefficients — and error drops. On a real pixel block there are no
+spikes to smear, so the rotation only *widens* the span, from 28.0 to 35.0, and
+error rises. Same operation, opposite outcome.
+
 **Why, in one number.** For a uniform quantizer whose range comes from a block's
 peak magnitude,
 
@@ -197,8 +210,13 @@ to dense at 4 bits:
 | k=16 | 4.23 | +4.17 dB | +6.50 dB |
 | k=64 (dense Gaussian) | 2.61 | **−0.00 dB** | **−0.00 dB** |
 
+![Rotation crossover](docs/figures/07_rotation_crossover.png)
+
 The gain decays monotonically and hits exactly zero at the rotation's own fixed
 point, then goes negative below it — which is where the pixel-block results sit.
+The middle panel quantifies how badly: **83% of Perlin blocks, 96% of gradient
+blocks and 100% of checkerboard blocks are already flatter than the rotation's
+fixed point**, so for them it is moving in the wrong direction.
 
 **Where the rotation does earn its place**, and what to use it for:
 

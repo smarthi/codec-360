@@ -14,12 +14,59 @@ the thing and the status of each claim. Sections 2–5 are the specification
 proper, written for implementers. Section 6 collects the derivations. Sections
 7–9 cover complexity, verification, and scope.
 
+**Figures.** Every figure in this document is generated from the real codebase
+on real synthetic content, with fixed seeds — none are illustrative-only.
+Regenerate them with:
+
+```bash
+python scripts/make_figures.py            # -> docs/figures/
+```
+
 ---
 
 ## 1. Summary for reviewers
 
 The prototype implements two codec paths that share an input stage and share no
 rate-distortion machinery at all.
+
+```mermaid
+flowchart TB
+    S["spherical signal<br/><i>f: direction → value</i>"] --> PR{{"projection"}}
+    PR -->|equirectangular| IMG["integer frames<br/>(T, H, W) uint8/uint16"]
+    PR -->|cubemap 3x2 grid| IMG
+
+    IMG --> M
+    IMG --> P
+
+    subgraph M ["MASTER PATH — archival, bit-exact"]
+        direction TB
+        M1["temporal integer differencing"] --> M2["reversible integer WHT<br/>on 8x8 blocks"]
+        M2 --> M3["per-block skip flags"]
+        M3 --> M4["context-modelled range coding"]
+        M4 --> M5{{"try all 3 coding modes,<br/>keep the smallest"}}
+    end
+
+    subgraph P ["PROXY PATH — editorial, bounded error"]
+        direction TB
+        P1["tile into length-64 vectors"] --> P2["subtract per-block mean"]
+        P2 --> P3["randomised Hadamard rotation<br/><i>optional — this is the experiment</i>"]
+        P3 --> P4["uniform scalar quantization"]
+        P4 --> P5["dequantize, unrotate, restore mean"]
+    end
+
+    M5 --> OUT1["bitstream<br/><b>decode == input, bit for bit</b>"]
+    P5 --> OUT2["reconstruction +<br/><b>(ratio, error) pair</b>"]
+
+    style M fill:#eef4ff,stroke:#4a76c4
+    style P fill:#fff0ee,stroke:#c4614a
+    style OUT1 fill:#e8f5e9,stroke:#3a7d44
+    style OUT2 fill:#e8f5e9,stroke:#3a7d44
+```
+
+Every stage of the master path is an integer bijection, so bit-exactness is a
+structural property rather than a tolerance that happens to be met. The proxy
+path's only lossy stage is the quantizer, and its error is bounded and measured
+at every operating point.
 
 **Master path** (`codec360.lossless`) — for archival and legal masters.
 Frame-to-frame integer differencing, then a reversible integer Walsh-Hadamard
@@ -112,6 +159,13 @@ projected coordinates. This matters: 2D noise in equirect space would be
 discontinuous at the `phi` wrap and degenerate at the poles, which would put
 seams into the test content and confound them with codec artefacts.
 
+![Synthetic signals in both projections](docs/figures/01_signals_and_projections.png)
+
+The checkerboard's polar cube faces show the effect directly: the same signal
+that is a clean grid near the equator becomes a radial starburst at the poles,
+which is the projection's distortion made visible rather than a property of the
+signal.
+
 `quantise(values, bit_depth)` maps `[0, 1]` floats to `uint8` or `uint16` by
 `round(v * (2**bit_depth - 1))`, clipped.
 
@@ -202,6 +256,13 @@ projection:
 The last metric is the one that decides which projection is more sample-efficient
 at matched quality, and it is the one that produces the counter-intuitive result
 in §6.4. Closed forms and their verification are in §6.4.
+
+![Sampling density](docs/figures/02_sampling_density.png)
+
+Reading the bottom-left panel: both curves are on log-log axes, so equirect's
+straight line of slope 1 is the `2H/pi` growth and the cubemap's flat line is the
+`3*sqrt(3)` cap. The bottom-right panel is the one that inverts the folklore —
+equirect sits *below* cubemap on sample cost, at every resolution.
 
 ---
 
@@ -299,6 +360,13 @@ not, so the result is a *scaled relative* of the orthonormal WHT, not the WHT
 itself. Irrelevant for a lossless codec, where only invertibility and energy
 compaction matter, but it is why the module never claims to compute "the" WHT.
 
+![One block through the reversible transform](docs/figures/03_lossless_transform.png)
+
+Panel (d) is the justification for §4.4. Level 0 — the single DC-like
+coefficient — has a magnitude distribution centred around `2^7`, while levels 1
+through 3 pile up near zero. A single probability table spanning both would spend
+most of its mass in the wrong place.
+
 **Padding.** `pad_to_blocks` edge-replicates up to a whole number of blocks.
 Replication rather than zero padding: a zero pad would inject a large artificial
 edge into the boundary blocks and cost real bits. The unpadded `(H, W)` travels
@@ -351,6 +419,12 @@ coefficients in every such block. This is not a micro-optimisation: LZ77
 obtains the same redundancy for free by matching whole repeated frames, so a
 block codec with no skip mechanism is not competitive on static content at all.
 Measured effect in `DECISIONS.md`.
+
+![Temporal stage and skip flags](docs/figures/04_lossless_temporal.png)
+
+Panel (c) is the whole argument in one image: on this frame only **1.9%** of
+blocks contain any nonzero coefficient. The other 98.1% cost one flag each
+instead of 64 near-zero symbols.
 
 ### 4.6 Entropy stage
 
@@ -489,6 +563,13 @@ Cost of the search: a few milliseconds of extra encode time and one header byte.
 Benefit: the guarantee, plus a per-content readout of when the transform is
 actually earning its place. `encode_frames(..., return_sizes=True)` reports the
 size of every candidate, which is what the report script uses.
+
+![Coding mode selection](docs/figures/05_lossless_modes.png)
+
+The right panel shows the mechanism. The checkerboard's pixels take exactly two
+values; its WHT coefficients are spread across roughly `[-500, 500]`. The
+transform has converted a 1-bit alphabet into wide-magnitude symbols, and the
+entropy coder then has to pay for them.
 
 ### 4.8 Container syntax
 
@@ -666,6 +747,17 @@ measure-zero coincidence rather than a property of the content, which is what
 turns "usually helps" into a distribution-free statement.
 
 The seed is shared by both sides, so the rotation costs **zero bits**.
+
+![What the rotation does to a vector](docs/figures/06_rotation_mechanism.png)
+
+This figure is the whole proxy-path argument. The quantizer step is set by the
+*span* of the values it has to cover, drawn as the dashed lines. On the spiky
+vector (top) the rotation collapses a span of 1.75 down to 0.52 by spreading two
+large spikes across all 64 coefficients — a smaller step, so less error. On a
+real pixel block (bottom) there are no spikes to spread; the rotation *widens*
+the span from 28.0 to 35.0 and the error goes up. Same operation, opposite
+outcome, and the incoherence `μ` in each title is the statistic that tells them
+apart.
 
 ### 5.5 Quantizer
 
@@ -853,6 +945,16 @@ of 2.0, well inside the factor-of-8 bound but not negligible. **If a downstream
 consumer needs a per-sample guarantee rather than an average one, the un-rotated
 arm is the one that provides it.**
 
+![Error profiles](docs/figures/08_error_profiles.png)
+
+The right panel makes the distinction concrete. The naive arm's error
+distribution stops dead at 8.7 — that is the `delta/2` bound binding, per
+sample. The rotated arm's runs on to 17.5 with a visible tail, because nothing
+bounds it per sample; only the L2 norm per block is controlled. The two spatial
+maps also differ in character: the naive arm's error is blocky, since each block
+gets its own step size, while the rotated arm's is a finer, more uniform
+texture.
+
 ### 6.3 When the rotation helps, and by how much
 
 #### 6.3.1 The high-rate model
@@ -904,6 +1006,14 @@ two regimes:
 - **Flat input** (`mu_before` near 1): no headroom. The rotation cannot help and
   the `O(sqrt(log n))` floor means it will actively *hurt*. Measured
   **−0.00 dB** at `k = 64`.
+
+![Rotation crossover](docs/figures/07_rotation_crossover.png)
+
+Panel (a) is the falsifiable part: the gain curve is predicted to cross zero at
+the rotation's own fixed point, and it does. Panel (b) explains why that dooms
+the pixel-block case — **83% of Perlin blocks, 96% of gradient blocks, and 100%
+of checkerboard blocks already sit below the fixed point**, so the rotation is
+moving them in the wrong direction. Panel (c) is the consequence.
 
 #### 6.3.3 Why it loses on real imagery
 

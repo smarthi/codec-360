@@ -231,6 +231,11 @@ emit no coefficient symbols.
 
 Both variants verified bit-exact, so this is a pure rate win.
 
+![Temporal stage and skip flags](docs/figures/04_lossless_temporal.png)
+
+Panel (c) is why the number is so large: on a typical frame of this sequence only
+**1.9%** of blocks contain a nonzero coefficient.
+
 **Why it is structural rather than an optimisation:** on 60fps content most
 blocks of a temporal residual are *identically* zero, and without the flag the
 coder pays a fraction of a bit for each of the 64 zero coefficients in every one
@@ -250,6 +255,8 @@ with no skip mechanism is not competitive on static content at all.
 | `TRANSFORM` | 56.9 KiB | the transform *inflates* a 2-symbol image into wide-magnitude coefficients |
 | `BYPASS` | **16.1 KiB** | models the value alphabet directly; chosen |
 | `STORED` | 128.0 KiB | the ceiling |
+
+![Coding mode selection](docs/figures/05_lossless_modes.png)
 
 **Why:** the block transform is not universally a win, and the failure is not
 subtle — it is a 3.5× rate penalty on near-Nyquist two-level content. An archival
