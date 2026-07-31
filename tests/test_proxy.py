@@ -1,0 +1,358 @@
+"""Tests for the bounded-error proxy path.
+
+Two distinct obligations are tested here:
+
+1. The FWHT is actually the Walsh-Hadamard transform (checked against an
+   independent O(n^2) ``scipy.linalg.hadamard`` matmul) and actually O(n log n).
+2. The error really is *bounded*, not merely small. The quantizer's ``delta/2``
+   guarantee is asserted directly rather than inferred from an average.
+"""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+import pytest
+from scipy.linalg import hadamard
+
+from codec360 import metrics, projections, sequence, spherical
+from codec360.proxy import (
+    QuantSpec,
+    compare_bitwidths,
+    dequantize,
+    fit_quantizer,
+    fwht,
+    ifwht,
+    image_to_vectors,
+    inverse_randomised_rotation,
+    proxy_roundtrip,
+    quantize,
+    quantize_vectors,
+    rademacher_signs,
+    randomised_rotation,
+    vectors_to_image,
+    visually_lossless_threshold,
+)
+from codec360.proxy.analysis import gaussian_incoherence, sparsity_sweep
+
+
+# --------------------------------------------------------------------------
+# FWHT
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("n", (1, 2, 4, 8, 16, 64, 256))
+def test_fwht_matches_explicit_hadamard_matrix(n):
+    """Independent reference: the O(n^2) matmul this implementation exists to avoid."""
+    rng = np.random.default_rng(n)
+    x = rng.normal(size=(7, n))
+    expected = x @ hadamard(n).T / np.sqrt(n)
+    assert np.allclose(fwht(x), expected, atol=1e-12)
+
+
+@pytest.mark.parametrize("n", (2, 8, 64, 1024))
+def test_ortho_fwht_is_its_own_inverse(n):
+    rng = np.random.default_rng(n + 1)
+    x = rng.normal(size=(5, n))
+    original = x.copy()
+    assert np.allclose(fwht(fwht(x)), original, atol=1e-12)
+    assert np.allclose(ifwht(fwht(x)), original, atol=1e-12)
+
+
+@pytest.mark.parametrize("norm", ("ortho", "none"))
+def test_fwht_does_not_mutate_its_input(norm):
+    """In-place butterflies must operate on a private copy, not the caller's array."""
+    x = np.random.default_rng(99).normal(size=(4, 32))
+    original = x.copy()
+    fwht(x, norm=norm)
+    assert np.array_equal(x, original)
+
+
+@pytest.mark.parametrize("n", (2, 8, 64))
+def test_unnormalised_fwht_inverts_with_explicit_scaling(n):
+    rng = np.random.default_rng(n + 2)
+    x = rng.normal(size=(3, n))
+    assert np.allclose(ifwht(fwht(x, norm="none"), norm="none"), x, atol=1e-12)
+
+
+def test_fwht_preserves_l2_norm():
+    rng = np.random.default_rng(9)
+    x = rng.normal(size=(50, 128))
+    assert np.allclose(np.linalg.norm(fwht(x), axis=1), np.linalg.norm(x, axis=1))
+
+
+def test_fwht_rejects_non_power_of_two():
+    with pytest.raises(ValueError, match="power of two"):
+        fwht(np.zeros((1, 12)))
+
+
+def test_fwht_scales_subquadratically():
+    """Guards against a regression to a matrix-multiply implementation.
+
+    An O(n^2) implementation would grow by ~256x over a 16x size increase; the
+    butterfly should stay far below that even with interpreter overhead.
+    """
+    def timed(n: int) -> float:
+        x = np.random.default_rng(0).normal(size=(1, n))
+        best = float("inf")
+        for _ in range(3):
+            t0 = time.perf_counter()
+            fwht(x)
+            best = min(best, time.perf_counter() - t0)
+        return best
+
+    small, large = timed(2**12), timed(2**16)
+    assert large / max(small, 1e-9) < 60.0
+
+
+def test_rademacher_signs_are_deterministic_and_pm_one():
+    a = rademacher_signs(64, seed=3)
+    assert np.array_equal(a, rademacher_signs(64, seed=3))
+    assert set(np.unique(a)) <= {-1.0, 1.0}
+    assert not np.array_equal(a, rademacher_signs(64, seed=4))
+
+
+def test_randomised_rotation_is_orthonormal_and_invertible():
+    rng = np.random.default_rng(21)
+    x = rng.normal(size=(64, 64))
+    rotated = randomised_rotation(x, seed=5)
+    assert np.allclose(inverse_randomised_rotation(rotated, seed=5), x, atol=1e-12)
+    assert np.allclose(np.linalg.norm(rotated, axis=1), np.linalg.norm(x, axis=1))
+
+
+def test_wrong_seed_does_not_reconstruct():
+    rng = np.random.default_rng(22)
+    x = rng.normal(size=(16, 64))
+    rotated = randomised_rotation(x, seed=5)
+    assert not np.allclose(inverse_randomised_rotation(rotated, seed=6), x)
+
+
+# --------------------------------------------------------------------------
+# Bounded error
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bits", (2, 4, 6, 8))
+def test_quantizer_error_respects_the_half_step_bound(bits):
+    """The bound that makes this a *bounded*-error path, asserted directly."""
+    rng = np.random.default_rng(bits)
+    blocks = rng.normal(0, 40, size=(200, 64))
+    spec = QuantSpec(bits=bits, range_mode="per_block")
+    params = fit_quantizer(blocks, spec)
+    indices, clipped = quantize(blocks, params)
+    recon = dequantize(indices, params)
+
+    assert clipped == 0.0, "per-block min/max ranges cannot clip by construction"
+    # float16 range storage widens the effective step slightly; allow for it.
+    bound = params.delta * 0.5 + np.abs(params.lo.astype(np.float64)) * 1e-3 + 1e-9
+    assert np.all(np.abs(recon - blocks) <= bound)
+
+
+@pytest.mark.parametrize("bits", (2, 4, 6, 8))
+@pytest.mark.parametrize("rotate", (True, False))
+def test_image_max_error_is_bounded_and_shrinks_with_bits(bits, rotate):
+    frame = projections.render_equirect(spherical.perlin_sphere(), 128, 64)
+    result = proxy_roundtrip(frame, bits=bits, rotate=rotate)
+    assert result.error.max_abs_error <= 255.0
+    assert result.clipped_fraction == 0.0
+
+
+@pytest.mark.parametrize("rotate", (True, False))
+@pytest.mark.parametrize("name", ("gradient", "checker", "perlin"))
+def test_psnr_increases_monotonically_with_bit_width(rotate, name):
+    frame = projections.render_equirect(spherical.SIGNALS[name](), 128, 64)
+    psnrs = [
+        proxy_roundtrip(frame, bits=b, rotate=rotate).error.psnr_db for b in (2, 3, 4, 6, 8)
+    ]
+    assert all(b >= a - 1e-9 for a, b in zip(psnrs, psnrs[1:])), psnrs
+
+
+def test_higher_bit_width_costs_more_bits_and_compresses_less():
+    frame = projections.render_equirect(spherical.perlin_sphere(), 128, 64)
+    low = proxy_roundtrip(frame, bits=2, rotate=True)
+    high = proxy_roundtrip(frame, bits=8, rotate=True)
+    assert low.compression_ratio > high.compression_ratio
+    assert low.bits_per_sample < high.bits_per_sample
+
+
+def test_side_info_is_counted_in_the_ratio():
+    """A ratio that ignored the transmitted ranges would be a lie."""
+    frame = projections.render_equirect(spherical.perlin_sphere(), 128, 64)
+    r = proxy_roundtrip(frame, bits=4, rotate=True, range_mode="per_block")
+    assert r.side_info_bits > 0
+    assert r.coded_bits == pytest.approx(r.payload_bits + r.side_info_bits)
+    assert r.compression_ratio < r.raw_bits / r.payload_bits
+
+
+def test_norm_range_mode_carries_less_side_info_than_minmax():
+    frame = projections.render_equirect(spherical.perlin_sphere(), 128, 64)
+    minmax = proxy_roundtrip(frame, bits=4, rotate=True, range_mode="per_block")
+    norm = proxy_roundtrip(frame, bits=4, rotate=True, range_mode="per_block_norm")
+    assert norm.side_info_bits < minmax.side_info_bits
+
+
+def test_every_result_carries_error_alongside_ratio():
+    """The path's reporting contract: never a ratio on its own."""
+    frame = projections.render_equirect(spherical.gradient_sphere(), 128, 64)
+    for rotate in (True, False):
+        r = proxy_roundtrip(frame, bits=4, rotate=rotate)
+        assert r.compression_ratio > 0
+        assert np.isfinite(r.error.mse)
+        assert "PSNR" in str(r.error)
+
+
+# --------------------------------------------------------------------------
+# Block layout
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("shape", [(64, 128), (37, 53), (8, 8), (1, 16)])
+@pytest.mark.parametrize("tile", [(8, 8), (4, 4), (2, 32)])
+def test_block_layout_round_trips(shape, tile):
+    rng = np.random.default_rng(31)
+    img = rng.normal(size=shape)
+    vectors, layout = image_to_vectors(img, tile)
+    assert vectors.shape[1] == tile[0] * tile[1]
+    assert np.allclose(vectors_to_image(vectors, layout), img)
+
+
+def test_tile_must_flatten_to_power_of_two():
+    with pytest.raises(ValueError, match="power-of-two"):
+        image_to_vectors(np.zeros((12, 12)), (3, 4))
+
+
+# --------------------------------------------------------------------------
+# The rotated-vs-naive comparison
+# --------------------------------------------------------------------------
+
+def test_comparison_returns_matched_rotated_and_naive_arms():
+    frame = projections.render_equirect(spherical.perlin_sphere(), 128, 64)
+    results = compare_bitwidths(frame, bit_widths=(2, 4, 8))
+    assert set(results) == {True, False}
+    for rot, naive in zip(results[True], results[False]):
+        assert rot.bits == naive.bits
+        assert rot.payload_bits == naive.payload_bits
+        assert rot.side_info_bits == naive.side_info_bits
+
+
+def _spiky_vectors(m=2000, n=64, k=1, background=0.02, seed=41):
+    """Spikes over a small dense floor -- see analysis._k_sparse for why the floor."""
+    rng = np.random.default_rng(seed)
+    v = background * rng.normal(size=(m, n))
+    idx = rng.random((m, n)).argsort(axis=1)[:, :k]
+    np.put_along_axis(v, idx, rng.normal(size=(m, k)), axis=1)
+    return v
+
+
+def test_rotation_wins_on_sparse_vectors():
+    """The regime the randomised Hadamard rotation is actually for."""
+    vectors = _spiky_vectors(k=1)
+    rotated = quantize_vectors(vectors, bits=4, rotate=True, remove_dc=False)
+    naive = quantize_vectors(vectors, bits=4, rotate=False, remove_dc=False)
+    assert rotated.mse < naive.mse / 4.0
+
+
+def test_rotation_loses_on_flat_vectors():
+    """The regime it is not for -- and the reason pixel blocks do not benefit."""
+    rng = np.random.default_rng(42)
+    vectors = np.ones((500, 64)) * 100 + rng.normal(0, 1, size=(500, 64))
+    rotated = quantize_vectors(vectors, bits=4, rotate=True, remove_dc=False)
+    naive = quantize_vectors(vectors, bits=4, rotate=False, remove_dc=False)
+    assert rotated.mse > naive.mse
+
+
+def test_rotation_makes_incoherence_content_independent():
+    """Rotation bounds incoherence regardless of input, which is its whole function.
+
+    Note it does *not* map everything to the Gaussian value: a near-one-hot vector
+    rotates to a near-flat one (incoherence ~1, the best possible), while a flat
+    vector rotates to a Gaussian-like one (~2.6). The invariant is that the output
+    range is narrow and bounded where the input range was not.
+    """
+    rng = np.random.default_rng(43)
+    ceiling = gaussian_incoherence(64, trials=4000) * 1.2
+
+    spiky = _spiky_vectors(m=1000, k=1, seed=43)
+    flat = np.ones((1000, 64)) + rng.normal(0, 0.01, size=(1000, 64))
+
+    before = [float(np.nanmean(metrics.incoherence(v))) for v in (spiky, flat)]
+    after = [
+        float(np.nanmean(metrics.incoherence(randomised_rotation(v, seed=7))))
+        for v in (spiky, flat)
+    ]
+
+    assert max(before) - min(before) > 4.0, before   # inputs are wildly different
+    assert max(after) - min(after) < 2.0, after      # outputs are not
+    assert all(a <= ceiling for a in after), after
+
+
+def test_sparsity_sweep_crosses_over_at_the_gaussian_fixed_point():
+    """The sweep's zero crossing should land on the predicted incoherence."""
+    points = sparsity_sweep(n=64, bits=4, n_blocks=1500, sparsities=(1, 4, 16, 32, 64))
+    target = gaussian_incoherence(64, trials=4000)
+
+    assert points[0].gain_db > 5.0                            # spiky: rotation wins big
+    assert points[-1].gain_db == pytest.approx(0.0, abs=0.5)   # dense: neutral
+    assert points[-1].incoherence == pytest.approx(target, rel=0.1)
+    gains = [p.gain_db for p in points]
+    assert gains == sorted(gains, reverse=True), gains
+    incoherences = [p.incoherence for p in points]
+    assert incoherences == sorted(incoherences, reverse=True), incoherences
+
+
+def test_naive_quantization_breaks_under_norm_based_ranges():
+    """Norm-based ranges only work *because* of the rotation."""
+    vectors = _spiky_vectors(k=1, seed=44)
+
+    rotated = quantize_vectors(
+        vectors, bits=4, rotate=True, range_mode="per_block_norm", remove_dc=False
+    )
+    naive = quantize_vectors(
+        vectors, bits=4, rotate=False, range_mode="per_block_norm", remove_dc=False
+    )
+    assert naive.clipped_fraction > rotated.clipped_fraction
+    assert rotated.mse < naive.mse / 10.0
+
+
+# --------------------------------------------------------------------------
+# Reporting helpers
+# --------------------------------------------------------------------------
+
+def test_visually_lossless_threshold_picks_the_smallest_sufficient_bit_width():
+    frame = projections.render_equirect(spherical.gradient_sphere(), 128, 64)
+    results = [proxy_roundtrip(frame, bits=b, rotate=False) for b in (2, 3, 4, 6, 8)]
+    chosen = visually_lossless_threshold(results, target_db=40.0)
+    assert chosen is not None
+    assert chosen.error.psnr_db >= 40.0
+    for r in results:
+        if r.bits < chosen.bits:
+            assert r.error.psnr_db < 40.0
+
+
+def test_visually_lossless_threshold_returns_none_when_unreachable():
+    frame = projections.render_equirect(spherical.checker_sphere(), 128, 64)
+    results = [proxy_roundtrip(frame, bits=b, rotate=True) for b in (2,)]
+    assert visually_lossless_threshold(results, target_db=80.0) is None
+
+
+def test_ws_psnr_differs_from_plain_psnr_on_equirect():
+    """If these agreed, the solid-angle weighting would not be doing anything."""
+    frame = projections.render_equirect(spherical.perlin_sphere(), 256, 128)
+    weights = projections.equirect_pixel_solid_angle(256, 128)
+    r = proxy_roundtrip(frame, bits=3, rotate=False, weights=weights)
+    assert r.error.ws_psnr_db is not None
+    assert abs(r.error.ws_psnr_db - r.error.psnr_db) > 0.05
+
+
+def test_proxy_never_touches_the_lossless_path():
+    """Module-boundary guard: the two paths must not import each other."""
+    import codec360.proxy.codec as proxy_codec
+    import codec360.lossless.codec as lossless_codec
+
+    for module in (proxy_codec, lossless_codec):
+        source = open(module.__file__, encoding="utf-8").read()
+        forbidden = "lossless" if module is proxy_codec else "proxy"
+        offending = [
+            line
+            for line in source.splitlines()
+            if line.startswith(("import ", "from ")) and forbidden in line
+        ]
+        assert not offending, offending

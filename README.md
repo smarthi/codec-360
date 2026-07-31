@@ -1,0 +1,270 @@
+# codec-360
+
+Prototype of a **dual-path codec** for 360-degree, 60fps spherical video.
+
+Two deliverables, not one, serving different purposes and deliberately kept apart:
+
+| | `codec360.lossless` | `codec360.proxy` |
+|---|---|---|
+| Purpose | archival / legal masters | editorial / preview proxies |
+| Contract | **bit-exact**, always | bounded error, always **measured** |
+| Rate control | none (no knob exists) | bits per dimension |
+| Reported as | compression ratio + bit-exactness verdict | **(compression ratio, error) pairs** |
+| Quantization | none anywhere in the path | uniform scalar, post-rotation |
+
+The two paths share the synthetic content generator, the projections, and the
+metrics module. They share no rate/distortion machinery, and a test asserts that
+neither imports the other — a quantizer leaking into the master path is a
+data-loss bug, and a lossless constraint leaking into the proxy path silently caps
+its compression.
+
+## Quick start
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+
+.venv/bin/python -m pytest tests -q          # 190 tests, ~3s
+.venv/bin/python scripts/run_report.py       # full report + plots into out/
+```
+
+`run_report.py` takes `--quick` (small, ~3s) or `--full` (1024x512, 60 frames,
+all three quantizer range modes). No network access and no media tooling required.
+
+## Layout
+
+```
+codec360/
+  spherical.py           synthetic spherical signals (functions of direction, not images)
+  perlin.py              vectorised 3D Perlin/fBm noise
+  projections.py         equirect + cubemap, exact per-pixel solid angles, density analysis
+  sequence.py            static background + moving object, 60fps semantics
+  metrics.py             MSE, PSNR, WS-PSNR, incoherence, compression ratio
+  lossless/              MASTER PATH
+    reversible_transform.py  integer-to-integer lifting Walsh-Hadamard
+    temporal.py              integer frame differencing + motion-compensation stub
+    entropy.py               context-modelled range coding (constriction)
+    codec.py                 container, coding-mode decision, bit-exactness verification
+  proxy/                 PROXY PATH
+    hadamard.py              O(n log n) FWHT butterfly + randomised rotation
+    quantizer.py             uniform scalar quantization, three range modes
+    codec.py                 rotate/quantize/reconstruct, (ratio, error) reporting
+    analysis.py              the incoherence sweep that explains the results
+  baselines/
+    ffmpeg_baseline.py       FFV1 / lossless AV1 / lossless HEVC, stubs out if absent
+    generic.py               zlib/bz2/lzma sanity floor
+scripts/run_report.py    Step 4: everything, end to end
+tests/                   190 tests
+```
+
+## What the numbers say
+
+All figures below are from `scripts/run_report.py` at its default size (equirect
+512x256, cubemap 6x128², 48-frame sequence), reproducible from a seed.
+
+### 1. Sampling density: equirect vs cubemap
+
+Computed from **exact** per-pixel solid angles (closed form, no small-angle
+approximation), verified in the tests to sum to 4π steradians to machine
+precision.
+
+| metric | equirect 512x256 | cubemap 6x128² |
+|---|---|---|
+| sampling non-uniformity (max/min) | **163.0x** | **5.11x** |
+| worst pixel footprint aspect | 163:1 | 1.72:1 |
+| samples vs ideal at matched worst-case density | 1.57x | 1.91x |
+
+Equirect's non-uniformity is `2H/π` — it **doubles every time you double the
+resolution** (40.7x at H=64, 651.9x at H=1024). Cubemap's is bounded by `3√3 ≈
+5.196` at every resolution.
+
+One honest counterpoint the folklore usually skips: at matched worst-case
+sampling density, **cubemap needs ~21% more samples than equirect**, not fewer
+(1.91x vs 1.57x the information-theoretic ideal). Equirect's excess sits at the
+poles, where solid angle is small, so it costs less total area than the
+eye-catching 163x suggests. The case for cubemap is bounded, near-isotropic
+sampling — which is what square block transforms and block motion search
+actually assume — not a smaller pixel count.
+
+### 2. Lossless master path — every round trip bit-exact
+
+| frame type | projection | ratio | bits/px | mode chosen | bit-exact |
+|---|---|---|---|---|---|
+| gradient | equirect | 4.69x | 1.705 | TRANSFORM | YES |
+| gradient | cubemap | 4.18x | 1.914 | TRANSFORM | YES |
+| checker | equirect | 7.96x | 1.005 | BYPASS | YES |
+| checker | cubemap | 7.95x | 1.006 | BYPASS | YES |
+| perlin | equirect | 1.84x | 4.350 | TRANSFORM | YES |
+| perlin | cubemap | 1.72x | 4.652 | TRANSFORM | YES |
+| 48-frame sequence, intra | equirect | 1.84x | 4.342 | TRANSFORM | YES |
+| 48-frame sequence, differenced | equirect | **57.72x** | 0.139 | TRANSFORM | YES |
+
+Temporal differencing is worth **31.3x** over coding every frame intra on
+60fps-style content. The range coder lands within 1.2% of its own model's entropy
+bound, so the remaining rate is in the model, not the coder.
+
+Three findings worth acting on:
+
+**The block transform is not universally a win.** On the near-Nyquist
+checkerboard it *inflates* the data — a 2-symbol image becomes wide-magnitude
+coefficients and the coded result is 58 KiB against a 128 KiB input plus wasted
+raw bits. A `BYPASS` mode that skips the transform and models the value alphabet
+directly gets 16 KiB instead, and a `STORED` mode caps the worst case so the
+master path **can never expand its input**. The encoder tries each and keeps the
+smallest.
+
+**A block-skip flag is not optional on 60fps content.** Most blocks of a temporal
+residual are identically zero; without a per-block significance flag the coder
+pays a fraction of a bit for each of the 64 zero coefficients inside every one of
+them. Adding it moved the sequence from 10.2x to 12.0x (12 frames at 128x64).
+
+**Generic compressors beat this codec on the synthetic content.** LZMA on raw
+frames gets 61.3x on the sequence against our 57.7x, and on single frames the gap
+is far wider: 17.1x vs 4.7x on the gradient and 1506x vs 8.0x on the
+checkerboard. This is reported rather than buried because it says two useful
+things:
+
+- The synthetic frames have *exact long-range* structure — near-identical rows, an
+  exactly periodic checkerboard — that LZ77 matches across a whole frame and an
+  8x8 block transform cannot see. Real footage has neither. **Absolute ratios on
+  this harness are not a performance forecast**; the harness is for verifying
+  correctness and comparing codec variants against each other.
+- LZ77's unbounded string matching acts as a crude motion-compensated predictor on
+  the translating object, which is exactly the job the temporal stage currently
+  stubs out. That gap quantifies what motion compensation is worth here.
+
+ffmpeg was not installed on the development machine, so the FFV1 / lossless-AV1 /
+lossless-HEVC comparisons report themselves as unavailable with a reason and
+everything else still runs. Install ffmpeg (`sudo apt install ffmpeg`) and rerun
+to fill them in — the code path is written and exercised, including a check that
+decodes the output back and verifies the "lossless" encoder really was lossless.
+
+### 3. Bounded-error proxy path — the rotation does **not** beat the baseline here
+
+This is the headline result, and it is negative. At matched bit-width **and**
+matched side-info budget, on 360 pixel blocks:
+
+| frame type | 4-bit rotated | 4-bit naive | rotation gain |
+|---|---|---|---|
+| gradient | 65.15 dB | 65.16 dB | −0.01 dB |
+| perlin | 47.34 dB | 48.71 dB | −1.37 dB |
+| checker | 28.21 dB | **exact** | −∞ |
+
+The checkerboard case is the sharpest: a 2-valued block's min/max range
+reproduces both of its values *exactly* at any bit-width ≥ 2, so naive
+quantization is lossless and the rotation strictly destroys that.
+
+**Why, in one number.** For a uniform quantizer whose range comes from a block's
+peak magnitude,
+
+```
+NMSE = incoherence² / (3 · (2^bits − 1)²)        incoherence = √n · ‖x‖∞ / ‖x‖₂
+```
+
+so the quantizer's efficiency *is* the incoherence of its input. A randomised
+Hadamard rotation replaces whatever incoherence the input had with a
+content-independent value — measured 2.61 for n=64, asymptotically √(2 ln n) =
+2.88. It is a **variance-reduction device, not a compaction device**: it helps
+only when the input is spikier than random, is neutral at that fixed point, and
+*hurts* below it. DC-removed 8x8 pixel blocks of all three frame types measure
+1.2–2.3, i.e. already flatter than a random rotation would make them.
+
+The prediction is falsifiable and it holds. Sweeping k-sparse vectors from spiky
+to dense at 4 bits:
+
+| input | incoherence | rotation gain (min/max range) | (norm-based range) |
+|---|---|---|---|
+| k=1 spikes | 7.12 | +11.15 dB | +16.54 dB |
+| k=4 | 6.19 | +8.25 dB | +12.20 dB |
+| k=16 | 4.23 | +4.17 dB | +6.50 dB |
+| k=64 (dense Gaussian) | 2.61 | **−0.00 dB** | **−0.00 dB** |
+
+The gain decays monotonically and hits exactly zero at the rotation's own fixed
+point, then goes negative below it — which is where the pixel-block results sit.
+
+**Where the rotation does earn its place**, and what to use it for:
+
+- Sparse/spiky residual coding: +4 to +16 dB at 4 bits.
+- Fixed-rate quantization with minimal side info. The `per_block_norm` range mode
+  transmits only each block's L2 norm (16 bits, half of what min/max costs) and
+  derives the range as ±3σ. That rule only works *because* of the rotation:
+  without it, spiky blocks clip catastrophically (measured 42x worse MSE, from
+  209x the clipped-sample fraction). This is the setting the randomised-Hadamard
+  argument is actually about.
+
+Recommendation for Sphere Studios: **do not ship the Hadamard rotation for
+pixel-block editorial proxies.** Spend the complexity on a decorrelating
+transform (DCT or the 5/3 wavelet) instead, which attacks energy compaction —
+the thing that is actually available in image blocks. Keep the rotation for
+residual coding and for norm-based fixed-rate paths.
+
+### 4. Crossover: where the proxy becomes "visually lossless"
+
+Smallest bit-width reaching 40 dB (equirect 512x256, per-block ranges):
+
+| frame type | naive | rotated |
+|---|---|---|
+| gradient | 2 bits (2.91x) | 2 bits (2.91x) |
+| checker | 2 bits, exact | 6 bits (1.19x) |
+| perlin | 3 bits (2.13x) | 3 bits (2.13x) |
+
+40 dB is the conventional 8-bit rule of thumb and nothing more. PSNR models no
+perceptual masking, and for headset viewing the relevant error is over the
+*viewport*, not the whole sphere. **WS-PSNR** (solid-angle weighted) is reported
+alongside every figure because plain PSNR on an equirect frame over-weights the
+poles by up to 163x; on these frames it runs ~0.3–1.3 dB below plain PSNR.
+
+Budget **3–4 bits/dimension** for editorial proxies of real textured footage, and
+confirm by eye before trusting it.
+
+## Design notes
+
+### How the master path is made bit-exact
+
+The ordinary 2-point Hadamard step `(a,b) → (a+b, a−b)` grows the dynamic range
+by a bit per stage, and its normalised form `((a+b)/2, a−b)` loses the low bit.
+The fix is the reversible S-transform, a two-step lifting factorisation:
+
+```
+forward:  d = b − a          inverse:  a = s − floor(d/2)
+          s = a + floor(d/2)           b = d + a
+```
+
+Each step updates one channel using only a *rounded* function of the other,
+un-updated channel, so the rounding is exactly reproducible by the decoder.
+Composed over the standard radix-2 butterfly network this gives an
+energy-compacting, exactly invertible integer transform in O(n log n).
+`np.floor_divide` is used rather than a right shift so negative-value semantics
+are floor by definition on every platform.
+
+The entropy coder is `constriction`'s range coder (not hand-rolled). What this
+project contributes is the model: exp-Golomb-style magnitude bucketing into a
+64-symbol alphabet plus raw low bits, with one probability table per subband
+level and per intra/difference frame class. Tables are measured and transmitted
+(two-pass, semi-adaptive) so whole numpy arrays can be coded in one call instead
+of a per-symbol Python loop — **and the table bytes are counted in every ratio
+reported here.**
+
+### What is deliberately out of scope
+
+- **Motion-compensated inter-prediction** — stub only. `temporal.py` defines the
+  `MotionModel` interface a real predictor must satisfy and documents the two
+  things that make it a project rather than a drop-in: camera pan is a *rotation
+  of the sphere*, which in equirect becomes a latitude-dependent shear (worst
+  exactly where equirect is already worst); and any sub-pixel interpolation must
+  be bit-specified or the master path silently stops being lossless.
+- **HEALPix / octahedral projections** — cubemap is sufficient to make the
+  sampling-density point quantitatively.
+- **Projector calibration / warp metadata** — a geometric problem, separate from
+  pixel compression; deliberately not conflated into the codec.
+- **GPU acceleration** — CPU numpy throughout.
+
+Two smaller known gaps, both measured rather than assumed:
+
+- Cubemap faces are packed into a 3x2 grid, so blocks straddling an internal seam
+  see a discontinuity that is not there on the sphere. Production codecs pad face
+  borders with reprojected neighbours; the cost of not doing so shows up as the
+  cubemap column running slightly behind equirect in the ratio table.
+- The proxy path is intra-only. The residual experiments quantize residual frames
+  directly rather than running a closed-loop temporal proxy, so they measure the
+  rotation's effect on residual statistics without modelling error feedback.

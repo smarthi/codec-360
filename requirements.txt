@@ -1,0 +1,16 @@
+# codec-360 prototype dependencies.
+# Pinned to the versions this prototype was developed and verified against.
+# Python 3.11+ (developed on 3.12.3).
+
+numpy==2.5.1
+scipy==1.18.0          # test-only: independent O(n^2) Hadamard reference
+matplotlib==3.11.1     # report plots
+constriction==0.5.0    # range coder for the lossless entropy stage
+pytest==9.1.1
+
+# Optional, not installed by this file:
+#   ffmpeg (system binary) -- enables the FFV1 / lossless-AV1 / lossless-HEVC
+#   baselines in codec360.baselines.ffmpeg_baseline. Without it those comparisons
+#   report themselves as unavailable and everything else still runs.
+#     Debian/Ubuntu:  sudo apt install ffmpeg
+#     macOS:          brew install ffmpeg
