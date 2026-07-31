@@ -18,6 +18,16 @@ neither imports the other — a quantizer leaking into the master path is a
 data-loss bug, and a lossless constraint leaking into the proxy path silently caps
 its compression.
 
+**Further reading.** This file is the *results* document — what was measured and
+what it means. Two companions:
+
+- [`ALGORITHM.md`](ALGORITHM.md) — full specification of both paths: dataflow,
+  normative bitstream syntax, decoder algorithm, and the derivations behind the
+  bit-exactness proof, the error bound, and the incoherence prediction.
+- [`DECISIONS.md`](DECISIONS.md) — every non-obvious design choice, the
+  alternative it was chosen over, and the measurement that justifies it, plus
+  known caveats and the improvements the measurements point at.
+
 ## Quick start
 
 ```bash
@@ -55,6 +65,10 @@ codec360/
     generic.py               zlib/bz2/lzma sanity floor
 scripts/run_report.py    Step 4: everything, end to end
 tests/                   190 tests
+
+ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
+DECISIONS.md             design choices, their evidence, known caveats
+README.md                this file: measured results and what they mean
 ```
 
 ## What the numbers say
@@ -116,7 +130,11 @@ smallest.
 **A block-skip flag is not optional on 60fps content.** Most blocks of a temporal
 residual are identically zero; without a per-block significance flag the coder
 pays a fraction of a bit for each of the 64 zero coefficients inside every one of
-them. Adding it moved the sequence from 10.2x to 12.0x (12 frames at 128x64).
+them. Measured by stubbing the flag out, it is worth **1.46x** on the 48-frame
+sequence (39.5x → 57.7x) and 1.18x on a smaller 12-frame case at 128x64 (10.2x →
+12.0x), both verified bit-exact either way. Without it the codec loses to plain
+LZMA by a wide margin (39.5x vs 61.3x); with it the gap narrows to 57.7x vs
+61.3x.
 
 **Generic compressors beat this codec on the synthetic content.** LZMA on raw
 frames gets 61.3x on the sequence against our 57.7x, and on single frames the gap
