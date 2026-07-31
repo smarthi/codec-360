@@ -827,7 +827,7 @@ figure attached, by design.
 ### 5.7 Visually lossless threshold
 
 `visually_lossless_threshold(results, target_db=40.0)` returns the smallest
-bit-width whose Peak-Signal-To_Noise-Ratio (PSNR) reaches the target.
+bit-width whose Peak-Signal-To-Noise-Ratio (PSNR) reaches the target.
 
 40 dB is the conventional rule of thumb for 8-bit content and nothing more. PSNR
 is not a perceptual metric, it does not model masking, and for 360 material
@@ -835,7 +835,7 @@ viewed through a headset the relevant quantity is error over the *viewport*, not
 over the whole sphere. Treat the result as a starting point for an eyeball check,
 not as a QC gate.
 
-WS-PSNR is available as `use_ws=True` and is the number to trust for a spherical
+Weighted-to-Spherically Uniform PSNR (WS-PSNR) is available as `use_ws=True` and is the number to trust for a spherical
 comparison — see §6.4.
 
 ---
