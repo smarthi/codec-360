@@ -18,6 +18,7 @@ easy to assert and easy to get wrong quantitatively, so every number reported by
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import IntEnum
 
 import numpy as np
 
@@ -25,6 +26,7 @@ from .spherical import SphericalSignal, quantise
 
 __all__ = [
     "FACE_NAMES",
+    "Projection",
     "equirect_directions",
     "equirect_pixel_solid_angle",
     "equirect_pixel_aspect",
@@ -45,6 +47,23 @@ __all__ = [
 ]
 
 FACE_NAMES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
+
+
+class Projection(IntEnum):
+    """How a 2D frame relates to the sphere.
+
+    Lives here, upstream of both codec paths, because it is a statement about
+    geometry rather than about coding. Both paths consume it -- the master path
+    to derive block shapes, the proxy path to derive solid-angle weights -- and
+    neither should have to import the other to name a projection.
+    """
+
+    #: No geometric assumption; treat the frame as a plain 2D image.
+    GENERIC = 0
+    #: Equirectangular: latitude-dependent anisotropy, unbounded toward the poles.
+    EQUIRECT = 1
+    #: Cubemap packed as a 3x2 grid of square faces.
+    CUBEMAP = 2
 
 # Orthonormal (right, up, forward) frame per face. A face pixel at cube
 # coordinates (u, v) in [-1, 1]^2 looks along u*right + v*up + forward.

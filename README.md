@@ -27,6 +27,11 @@ what it means. Two companions:
 - [`DECISIONS.md`](DECISIONS.md) — every non-obvious design choice, the
   alternative it was chosen over, and the measurement that justifies it, plus
   known caveats and the improvements the measurements point at.
+- [`JACOBIAN_EXPERIMENTS.md`](JACOBIAN_EXPERIMENTS.md) — three attempts to use
+  the projection's own geometry as an *input* to encoding rather than only to
+  score results afterwards: anisotropic block shapes (ships, +0.9–3.7%,
+  bit-exact), solid-angle bit allocation (a real WS-PSNR-for-PSNR trade), and
+  block pre-warping (does not ship).
 
 ## Quick start
 
@@ -34,9 +39,10 @@ what it means. Two companions:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m pytest tests -q          # 197 tests, ~3s
+.venv/bin/python -m pytest tests -q          # 272 tests, ~3s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
 .venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
+.venv/bin/python scripts/run_jacobian_report.py --figures   # the geometry experiments
 ```
 
 `run_report.py` takes `--quick` (small, ~3s) or `--full` (1024x512, 60 frames,
@@ -52,6 +58,7 @@ codec360/
   sequence.py            static background + moving object, 60fps semantics
   metrics.py             MSE, PSNR, WS-PSNR, incoherence, compression ratio
   lossless/              MASTER PATH
+    block_geometry.py        Jacobian-derived block shapes per latitude band
     reversible_transform.py  integer-to-integer lifting Walsh-Hadamard
     temporal.py              integer frame differencing + motion-compensation stub
     entropy.py               context-modelled range coding (constriction)
@@ -59,18 +66,22 @@ codec360/
   proxy/                 PROXY PATH
     hadamard.py              O(n log n) FWHT butterfly + randomised rotation
     quantizer.py             uniform scalar quantization, three range modes
+    allocation.py            solid-angle bit allocation at a matched budget
+    prewarp.py               block resampling to a locally isotropic grid (lossy)
     codec.py                 rotate/quantize/reconstruct, (ratio, error) reporting
     analysis.py              the incoherence sweep that explains the results
   baselines/
     ffmpeg_baseline.py       FFV1 / lossless AV1 / lossless HEVC, stubs out if absent
     generic.py               zlib/bz2/lzma sanity floor
-scripts/run_report.py    Step 4: everything, end to end
-scripts/make_figures.py  the figures in the docs, all from real runs
-tests/                   197 tests
+scripts/run_report.py            Step 4: everything, end to end
+scripts/make_figures.py          the figures in the docs, all from real runs
+scripts/run_jacobian_report.py   the three geometry experiments, tables + figures
+tests/                   272 tests
 docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
 DECISIONS.md             design choices, their evidence, known caveats
+JACOBIAN_EXPERIMENTS.md  geometry-driven encoding: what worked and what did not
 README.md                this file: measured results and what they mean
 ```
 

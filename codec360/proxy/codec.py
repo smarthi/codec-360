@@ -35,7 +35,9 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..metrics import ErrorStats, error_stats, incoherence
+from .allocation import BitAllocation
 from .hadamard import inverse_randomised_rotation, randomised_rotation
+from .prewarp import WarpPlan, apply_warp, invert_warp
 from .quantizer import QuantParams, QuantSpec, dequantize, fit_quantizer, quantize
 
 __all__ = [
@@ -120,12 +122,18 @@ def quantize_vectors(
     clip_sigma: float = 3.0,
     remove_dc: bool = True,
     seed: int = DEFAULT_SEED,
+    bits_per_block: np.ndarray | None = None,
 ) -> VectorQuantResult:
     """Rotate (optionally), quantize, and reconstruct a set of vectors.
 
     ``vectors`` has shape (n_blocks, n) with n a power of two. ``rotate=False``
     gives the naive per-dimension baseline at the same bit-width and the same
     side-info budget.
+
+    ``bits_per_block`` overrides the flat ``bits`` with one width per block, as
+    produced by :mod:`codec360.proxy.allocation`. The payload cost is then the
+    real sum rather than ``bits * n``, so a matched-budget comparison stays
+    matched even though the widths differ.
     """
     x = np.asarray(vectors, dtype=np.float64)
     if x.ndim != 2:
@@ -142,7 +150,7 @@ def quantize_vectors(
     coeffs = randomised_rotation(centred, seed=seed) if rotate else centred
 
     spec = QuantSpec(bits=bits, range_mode=range_mode, clip_sigma=clip_sigma)
-    params: QuantParams = fit_quantizer(coeffs, spec)
+    params: QuantParams = fit_quantizer(coeffs, spec, bits_per_block=bits_per_block)
     indices, clipped = quantize(coeffs, params)
     dequantized = dequantize(indices, params)
 
@@ -150,18 +158,23 @@ def quantize_vectors(
     if dc is not None:
         recovered = recovered + dc
 
+    if bits_per_block is None:
+        payload_bits = float(bits * x.size)
+    else:
+        payload_bits = float(np.sum(np.asarray(bits_per_block, dtype=np.float64)) * n)
+
     side_bits = params.side_info_bits() + (16.0 * n_blocks if remove_dc else 0.0)
     return VectorQuantResult(
         reconstruction=recovered,
         indices=indices,
         mse=float(np.mean((recovered - x) ** 2)),
         clipped_fraction=clipped,
-        payload_bits=float(bits * x.size),
+        payload_bits=payload_bits,
         side_info_bits=side_bits,
         delta_max=float(np.max(params.delta)),
         incoherence_before=float(np.nanmean(incoherence(centred))),
         incoherence_after=float(np.nanmean(incoherence(coeffs))),
-        n_levels=spec.n_levels,
+        n_levels=int(np.max(params.levels)),
     )
 
 
@@ -189,6 +202,10 @@ class ProxyResult:
     incoherence_before: float
     incoherence_after: float
     reconstruction: np.ndarray = field(repr=False, default=None)
+    #: Per-block bit-widths, when a rate allocator set them. ``None`` means flat.
+    allocation: "BitAllocation | None" = field(repr=False, default=None)
+    #: True when blocks were resampled onto a locally-isotropic grid first.
+    prewarped: bool = False
 
     @property
     def coded_bits(self) -> float:
@@ -213,7 +230,13 @@ class ProxyResult:
 
     @property
     def label(self) -> str:
-        return f"{'rotated' if self.rotate else 'naive  '} {self.bits}-bit"
+        tags = "".join(
+            [
+                " jac-alloc" if self.allocation is not None else "",
+                " prewarp" if self.prewarped else "",
+            ]
+        )
+        return f"{'rotated' if self.rotate else 'naive  '} {self.bits}-bit{tags}"
 
     def __str__(self) -> str:
         return (
@@ -241,14 +264,29 @@ def proxy_roundtrip(
     seed: int = DEFAULT_SEED,
     peak: float = 255.0,
     weights: np.ndarray | None = None,
+    allocation: "BitAllocation | None" = None,
+    prewarp: "WarpPlan | None" = None,
 ) -> ProxyResult:
     """Run one proxy encode/decode on an image and measure both rate and error.
 
     ``rotate=False`` is the naive per-dimension baseline at the same bit-width and
     the same side-info budget.
+
+    ``allocation`` replaces the flat bit-width with per-block widths summing to
+    the same total (see :mod:`codec360.proxy.allocation`). ``prewarp`` resamples
+    each block onto a locally-isotropic grid first (see
+    :mod:`codec360.proxy.prewarp`). The two are independent by design so their
+    effects can be measured apart rather than as one combined number.
     """
     reference = np.asarray(image, dtype=np.float64)
-    vectors, layout = image_to_vectors(reference, tile)
+    source = apply_warp(reference, prewarp) if prewarp is not None else reference
+    vectors, layout = image_to_vectors(source, tile)
+
+    if allocation is not None and allocation.n_blocks != vectors.shape[0]:
+        raise ValueError(
+            f"allocation covers {allocation.n_blocks} blocks but the image has "
+            f"{vectors.shape[0]} -- the allocation must be built for this exact geometry"
+        )
 
     vq = quantize_vectors(
         vectors,
@@ -258,8 +296,11 @@ def proxy_roundtrip(
         clip_sigma=clip_sigma,
         remove_dc=remove_dc,
         seed=seed,
+        bits_per_block=None if allocation is None else allocation.bits,
     )
     recon_image = vectors_to_image(vq.reconstruction, layout)
+    if prewarp is not None:
+        recon_image = invert_warp(recon_image, prewarp)
 
     n_samples = reference.size
     return ProxyResult(
@@ -279,6 +320,8 @@ def proxy_roundtrip(
         incoherence_before=vq.incoherence_before,
         incoherence_after=vq.incoherence_after,
         reconstruction=recon_image,
+        allocation=allocation,
+        prewarped=prewarp is not None,
     )
 
 

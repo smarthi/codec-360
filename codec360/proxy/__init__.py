@@ -11,8 +11,23 @@ path silently caps its compression.
 
 Pipeline: block into vectors -> randomised Hadamard rotation -> uniform scalar
 quantization -> dequantize -> inverse rotation.
+
+Two optional geometric stages sit either side of that core, both driven purely by
+the projection and both costing zero side information:
+
+* :mod:`~codec360.proxy.allocation` -- per-block bit-widths from solid angle, at
+  a matched total budget.
+* :mod:`~codec360.proxy.prewarp` -- resampling each block onto a locally
+  isotropic grid. Lossy by construction, hence proxy-path-only.
 """
 
+from .allocation import (
+    BitAllocation,
+    allocate_bits,
+    block_solid_angles,
+    flat_allocation,
+    jacobian_allocation,
+)
 from .codec import (
     DEFAULT_SEED,
     ProxyResult,
@@ -31,6 +46,13 @@ from .hadamard import (
     rademacher_signs,
     randomised_rotation,
 )
+from .prewarp import (
+    WarpPlan,
+    apply_warp,
+    invert_warp,
+    plan_warp,
+    warp_noise_floor,
+)
 from .quantizer import (
     RANGE_MODES,
     QuantParams,
@@ -44,6 +66,16 @@ __all__ = [
     "DEFAULT_SEED",
     "ProxyResult",
     "VectorQuantResult",
+    "BitAllocation",
+    "allocate_bits",
+    "block_solid_angles",
+    "flat_allocation",
+    "jacobian_allocation",
+    "WarpPlan",
+    "plan_warp",
+    "apply_warp",
+    "invert_warp",
+    "warp_noise_floor",
     "quantize_vectors",
     "proxy_roundtrip",
     "compare_bitwidths",

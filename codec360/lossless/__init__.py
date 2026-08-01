@@ -9,7 +9,9 @@ Pipeline: temporal integer differencing -> reversible integer lifting Walsh-
 Hadamard on blocks -> context-modelled range coding.
 """
 
+from .block_geometry import Band, BlockPlan, Projection, plan_blocks
 from .codec import (
+    BlockMode,
     CodingMode,
     LosslessResult,
     decode_frames,
@@ -17,9 +19,14 @@ from .codec import (
     roundtrip,
 )
 from .reversible_transform import (
+    coefficient_levels_2d,
     inverse_transform_blocks,
+    inverse_transform_blocks_2d,
+    inverse_transform_plan,
     inverse_wht_int,
     transform_blocks,
+    transform_blocks_2d,
+    transform_plan,
     wht_int,
 )
 from .temporal import (
@@ -29,6 +36,7 @@ from .temporal import (
 )
 
 __all__ = [
+    "BlockMode",
     "CodingMode",
     "LosslessResult",
     "encode_frames",
@@ -38,6 +46,15 @@ __all__ = [
     "inverse_wht_int",
     "transform_blocks",
     "inverse_transform_blocks",
+    "transform_blocks_2d",
+    "inverse_transform_blocks_2d",
+    "transform_plan",
+    "inverse_transform_plan",
+    "coefficient_levels_2d",
+    "Band",
+    "BlockPlan",
+    "Projection",
+    "plan_blocks",
     "TemporalMode",
     "forward_temporal",
     "inverse_temporal",

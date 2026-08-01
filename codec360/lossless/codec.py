@@ -2,18 +2,25 @@
 
 Bitstream layout (little-endian throughout)::
 
-    magic   6 bytes  b"C360M1"
-    version 1 byte
-    dtype   1 byte   0 = uint8, 1 = uint16
-    block   1 byte   spatial transform block size
-    mode    1 byte   0 = intra, 1 = temporal difference
-    coding  1 byte   0 = transform, 1 = transform bypass, 2 = stored raw
+    magic      6 bytes  b"C360M1"
+    version    1 byte
+    dtype      1 byte   0 = uint8, 1 = uint16
+    block      1 byte   base spatial transform block size
+    mode       1 byte   0 = intra, 1 = temporal difference
+    coding     1 byte   0 = transform, 1 = transform bypass, 2 = stored raw
+    projection 1 byte   0 = generic, 1 = equirect, 2 = cubemap
+    blocks     1 byte   0 = fixed square, 1 = anisotropic latitude bands
     n_frames, height, width   3 x uint32   (unpadded dimensions)
     payload_len uint32
     payload  <- single context-modelled range-coded stream for the whole GOP
 
 Everything needed to decode is in the header; the decoder reconstructs the
 entropy contexts from the geometry rather than reading them from the stream.
+The same is true of the *block geometry* itself: with ``blocks = 1`` the
+per-latitude-band block shapes are recomputed by
+:func:`~codec360.lossless.block_geometry.plan_blocks` from ``projection``,
+``height``, ``width`` and ``block``, all of which are already above. Nothing
+about the band layout is transmitted.
 
 The whole group of pictures is entropy-coded as one stream so that a single set
 of probability tables is amortised over all frames. The intra frame and the
@@ -44,20 +51,30 @@ from enum import IntEnum
 import numpy as np
 
 from . import entropy
+from .block_geometry import BlockPlan, Projection, plan_blocks
 from .reversible_transform import (
-    coefficient_levels,
-    inverse_transform_blocks,
-    pad_to_blocks,
-    transform_blocks,
+    inverse_transform_plan,
+    pad_to_plan,
+    plan_level_map,
+    plan_n_levels,
+    transform_plan,
     unpad_from_blocks,
 )
 from .temporal import TemporalMode, forward_temporal, inverse_temporal
 
-__all__ = ["CodingMode", "LosslessResult", "encode_frames", "decode_frames", "roundtrip"]
+__all__ = [
+    "BlockMode",
+    "CodingMode",
+    "LosslessResult",
+    "Projection",
+    "encode_frames",
+    "decode_frames",
+    "roundtrip",
+]
 
 _MAGIC = b"C360M1"
-_VERSION = 2
-_HEADER_FMT = "<6sBBBBBIIII"
+_VERSION = 3
+_HEADER_FMT = "<6sBBBBBBBIIII"
 _DTYPES = {0: np.uint8, 1: np.uint16}
 _DTYPE_CODES = {np.dtype(np.uint8): 0, np.dtype(np.uint16): 1}
 
@@ -71,6 +88,21 @@ class CodingMode(IntEnum):
     BYPASS = 1
     #: Raw sample bytes. The ceiling that stops the codec ever expanding input.
     STORED = 2
+
+
+class BlockMode(IntEnum):
+    """Block geometry for the spatial transform.
+
+    ``ANISOTROPIC`` is a pure geometry decision derived from the header, so it
+    costs no side information and cannot affect invertibility -- each band is
+    still a set of non-overlapping power-of-two blocks running the same exact
+    integer lifting transform.
+    """
+
+    #: Uniform ``block x block`` squares everywhere. The original behaviour.
+    FIXED = 0
+    #: Per-latitude-band shapes sized from the projection Jacobian.
+    ANISOTROPIC = 1
 
 
 @dataclass
@@ -93,6 +125,10 @@ class LosslessResult:
     encode_seconds: float
     decode_seconds: float
     entropy_bound_bits: float
+    projection: Projection = Projection.GENERIC
+    block_mode: BlockMode = BlockMode.FIXED
+    #: The block geometry actually used. Derived, never transmitted.
+    plan: BlockPlan | None = None
     #: Bitstream size for each mode the encoder considered, for reporting.
     mode_sizes: dict[str, int] | None = None
 
@@ -131,22 +167,36 @@ def _as_frames(frames: np.ndarray) -> np.ndarray:
     return arr
 
 
-def _build_contexts(n_frames: int, height: int, width: int, block: int, mode: TemporalMode):
+def _resolve_plan(
+    projection: Projection, block_mode: BlockMode, block: int, height: int, width: int
+) -> BlockPlan:
+    """The block plan for one frame geometry. Identical on both sides by construction."""
+    return plan_blocks(
+        projection,
+        height,
+        width,
+        base=block,
+        anisotropic=block_mode is BlockMode.ANISOTROPIC,
+    )
+
+
+def _build_contexts(plan: BlockPlan, n_frames: int, mode: TemporalMode):
     """Per-coefficient context ids, plus the context count.
 
     Contexts are (subband level) x (intra frame vs difference frame). The array
     is a pure function of the arguments, which is what lets the decoder rebuild
-    it without any of it being transmitted.
+    it without any of it being transmitted. With anisotropic bands the level map
+    varies down the frame, but it is still a pure function of the plan, which is
+    itself a pure function of header fields.
     """
-    levels = coefficient_levels(block)
-    n_levels = int(levels.max()) + 1
-    tile = np.tile(levels, (height // block, width // block))
+    tile = plan_level_map(plan)
+    n_levels = plan_n_levels(plan)
 
     if mode is TemporalMode.INTRA or n_frames == 1:
-        contexts = np.broadcast_to(tile, (n_frames, height, width)).reshape(-1)
+        contexts = np.broadcast_to(tile, (n_frames, plan.height, plan.width)).reshape(-1)
         return np.ascontiguousarray(contexts), n_levels
 
-    stacked = np.empty((n_frames, height, width), dtype=np.int64)
+    stacked = np.empty((n_frames, plan.height, plan.width), dtype=np.int64)
     stacked[0] = tile
     stacked[1:] = tile + n_levels
     return stacked.reshape(-1), 2 * n_levels
@@ -171,14 +221,11 @@ def _bypass_alphabet(bytes_per_sample: int) -> tuple[int, int]:
     return 511, 255
 
 
-def _block_grid(coeffs: np.ndarray, block: int) -> np.ndarray:
-    """View a coefficient stack (n, hp, wp) as (n, hb, wb, block, block)."""
-    n, hp, wp = coeffs.shape
-    return coeffs.reshape(n, hp // block, block, wp // block, block).transpose(0, 1, 3, 2, 4)
-
-
-def _skip_flags(coeffs: np.ndarray, block: int) -> np.ndarray:
+def _skip_flags(coeffs: np.ndarray, plan: BlockPlan) -> np.ndarray:
     """One flag per block: 1 if any coefficient in it is nonzero.
+
+    Ordered frame-major, then band in plan order, then raster within the band --
+    a deterministic order the decoder reproduces from the plan.
 
     On 60fps content most blocks of a temporal residual are *identically* zero, and
     without this flag the coder pays a fraction of a bit for every one of the 64
@@ -187,8 +234,15 @@ def _skip_flags(coeffs: np.ndarray, block: int) -> np.ndarray:
     the same redundancy for free by matching whole repeated frames, so a codec
     without a skip mechanism is not actually competitive on static content.
     """
-    grid = _block_grid(coeffs, block)
-    return np.any(grid != 0, axis=(3, 4)).reshape(-1).astype(np.int64)
+    n = coeffs.shape[0]
+    parts = []
+    for band in plan.bands:
+        sub = coeffs[:, band.row_start : band.row_stop, :]
+        grid = sub.reshape(
+            n, band.blocks_down, band.bh, band.blocks_across(plan.width), band.bw
+        )
+        parts.append(np.any(grid != 0, axis=(2, 4)).reshape(n, -1))
+    return np.concatenate(parts, axis=1).reshape(-1).astype(np.int64)
 
 
 def _flag_contexts(n_frames: int, n_blocks_per_frame: int, mode: TemporalMode):
@@ -200,46 +254,52 @@ def _flag_contexts(n_frames: int, n_blocks_per_frame: int, mode: TemporalMode):
     return ctx, 2
 
 
-def _significant_mask(flags: np.ndarray, shape: tuple[int, int, int], block: int) -> np.ndarray:
-    """Expand per-block flags to a per-coefficient boolean mask of ``shape``."""
-    n, hp, wp = shape
-    per_block = flags.reshape(n, hp // block, wp // block)
-    expanded = np.repeat(np.repeat(per_block, block, axis=1), block, axis=2)
-    return expanded.astype(bool)
+def _significant_mask(flags: np.ndarray, plan: BlockPlan, n: int) -> np.ndarray:
+    """Expand per-block flags to a per-coefficient boolean mask, shape (n, H, W)."""
+    per_frame = flags.reshape(n, plan.n_blocks)
+    out = np.empty((n, plan.height, plan.width), dtype=bool)
+    offset = 0
+    for band in plan.bands:
+        across = band.blocks_across(plan.width)
+        count = band.blocks_down * across
+        grid = per_frame[:, offset : offset + count].reshape(n, band.blocks_down, across)
+        expanded = np.repeat(np.repeat(grid, band.bh, axis=1), band.bw, axis=2)
+        out[:, band.row_start : band.row_stop, :] = expanded.astype(bool)
+        offset += count
+    return out
 
 
-def _transform_payload(residuals: np.ndarray, block: int, mode: TemporalMode) -> bytes:
+def _transform_payload(residuals: np.ndarray, plan: BlockPlan, mode: TemporalMode) -> bytes:
     n = residuals.shape[0]
     coeffs = np.stack(
-        [transform_blocks(pad_to_blocks(residuals[t], block)[0], block) for t in range(n)]
+        [transform_plan(pad_to_plan(residuals[t], plan)[0], plan) for t in range(n)]
     )
-    _, hp, wp = coeffs.shape
 
-    flags = _skip_flags(coeffs, block)
-    flag_ctx, n_flag_ctx = _flag_contexts(n, (hp // block) * (wp // block), mode)
+    flags = _skip_flags(coeffs, plan)
+    flag_ctx, n_flag_ctx = _flag_contexts(n, plan.n_blocks, mode)
     flag_payload = entropy.encode_direct(flags, flag_ctx, n_flag_ctx, alphabet=2, offset=0)
 
-    contexts, n_contexts = _build_contexts(n, hp, wp, block, mode)
-    keep = _significant_mask(flags, coeffs.shape, block).reshape(-1)
+    contexts, n_contexts = _build_contexts(plan, n, mode)
+    keep = _significant_mask(flags, plan, n).reshape(-1)
     value_payload = entropy.encode_values(
         coeffs.reshape(-1)[keep], contexts[keep], n_contexts
     )
     return struct.pack("<I", len(flag_payload)) + flag_payload + value_payload
 
 
-def _transform_coefficients(payload: bytes, n: int, hp: int, wp: int, block: int, mode: TemporalMode):
+def _transform_coefficients(payload: bytes, n: int, plan: BlockPlan, mode: TemporalMode):
     """Inverse of :func:`_transform_payload`: recover the full coefficient stack."""
     (flag_len,) = struct.unpack("<I", payload[:4])
-    flag_ctx, n_flag_ctx = _flag_contexts(n, (hp // block) * (wp // block), mode)
+    flag_ctx, n_flag_ctx = _flag_contexts(n, plan.n_blocks, mode)
     flags = entropy.decode_direct(payload[4 : 4 + flag_len], flag_ctx, n_flag_ctx)
 
-    contexts, n_contexts = _build_contexts(n, hp, wp, block, mode)
-    keep = _significant_mask(flags, (n, hp, wp), block).reshape(-1)
+    contexts, n_contexts = _build_contexts(plan, n, mode)
+    keep = _significant_mask(flags, plan, n).reshape(-1)
     values = entropy.decode_values(payload[4 + flag_len :], contexts[keep], n_contexts)
 
-    coeffs = np.zeros(n * hp * wp, dtype=np.int64)
+    coeffs = np.zeros(n * plan.height * plan.width, dtype=np.int64)
     coeffs[keep] = values
-    return coeffs.reshape(n, hp, wp)
+    return coeffs.reshape(n, plan.height, plan.width)
 
 
 def _bypass_payload(residuals: np.ndarray, mode: TemporalMode, bytes_per_sample: int) -> bytes:
@@ -251,7 +311,15 @@ def _bypass_payload(residuals: np.ndarray, mode: TemporalMode, bytes_per_sample:
     )
 
 
-def _pack(arr: np.ndarray, block: int, mode: TemporalMode, coding: CodingMode, payload: bytes) -> bytes:
+def _pack(
+    arr: np.ndarray,
+    block: int,
+    mode: TemporalMode,
+    coding: CodingMode,
+    projection: Projection,
+    block_mode: BlockMode,
+    payload: bytes,
+) -> bytes:
     n, h, w = arr.shape
     header = struct.pack(
         _HEADER_FMT,
@@ -261,6 +329,8 @@ def _pack(arr: np.ndarray, block: int, mode: TemporalMode, coding: CodingMode, p
         block,
         {TemporalMode.INTRA: 0, TemporalMode.DIFFERENCE: 1}[mode],
         int(coding),
+        int(projection),
+        int(block_mode),
         n,
         h,
         w,
@@ -275,6 +345,8 @@ def encode_frames(
     block: int = 8,
     mode: TemporalMode = TemporalMode.DIFFERENCE,
     coding: CodingMode | None = None,
+    projection: Projection = Projection.GENERIC,
+    block_mode: BlockMode = BlockMode.FIXED,
     return_sizes: bool = False,
 ) -> bytes | tuple[bytes, dict[str, int]]:
     """Encode integer frames losslessly. ``frames`` is (n, h, w) or (h, w).
@@ -282,25 +354,35 @@ def encode_frames(
     With ``coding=None`` (default) every applicable coding mode is tried and the
     smallest bitstream wins. Pass an explicit :class:`CodingMode` to force one,
     which is what the reporting script does to show what each mode costs.
+
+    ``projection`` and ``block_mode`` together select the spatial block geometry.
+    They only affect ``TRANSFORM`` mode -- ``BYPASS`` and ``STORED`` have no
+    blocks -- but they are written to the header unconditionally so the stream
+    stays self-describing.
     """
     arr = _as_frames(frames)
     residuals = forward_temporal(arr, mode)
     bps = arr.dtype.itemsize
+    _, h, w = arr.shape
+    plan = _resolve_plan(projection, block_mode, block, h, w)
 
     candidates: dict[CodingMode, bytes] = {}
     wanted = [coding] if coding is not None else list(CodingMode)
 
+    def pack(cm: CodingMode, payload: bytes) -> bytes:
+        return _pack(arr, block, mode, cm, projection, block_mode, payload)
+
     for cm in wanted:
         if cm is CodingMode.TRANSFORM:
-            candidates[cm] = _pack(arr, block, mode, cm, _transform_payload(residuals, block, mode))
+            candidates[cm] = pack(cm, _transform_payload(residuals, plan, mode))
         elif cm is CodingMode.BYPASS:
             if _bypass_alphabet(bps)[0] == 0:
                 if coding is not None:
                     raise ValueError("bypass mode is only available for 8-bit samples")
                 continue
-            candidates[cm] = _pack(arr, block, mode, cm, _bypass_payload(residuals, mode, bps))
+            candidates[cm] = pack(cm, _bypass_payload(residuals, mode, bps))
         elif cm is CodingMode.STORED:
-            candidates[cm] = _pack(arr, block, mode, cm, arr.tobytes())
+            candidates[cm] = pack(cm, arr.tobytes())
 
     best = min(candidates.items(), key=lambda kv: len(kv[1]))[1]
     if return_sizes:
@@ -311,9 +393,10 @@ def encode_frames(
 def decode_frames(bitstream: bytes) -> np.ndarray:
     """Decode a bitstream produced by :func:`encode_frames`."""
     head_size = struct.calcsize(_HEADER_FMT)
-    magic, version, dtype_code, block, mode_code, coding_code, n, h, w, payload_len = struct.unpack(
-        _HEADER_FMT, bitstream[:head_size]
-    )
+    (
+        magic, version, dtype_code, block, mode_code, coding_code,
+        projection_code, block_mode_code, n, h, w, payload_len,
+    ) = struct.unpack(_HEADER_FMT, bitstream[:head_size])
     if magic != _MAGIC:
         raise ValueError("not a codec-360 master bitstream")
     if version != _VERSION:
@@ -331,17 +414,20 @@ def decode_frames(bitstream: bytes) -> np.ndarray:
         contexts, n_contexts = _bypass_contexts(n, h, w, mode)
         residuals = entropy.decode_direct(payload, contexts, n_contexts).reshape(n, h, w)
     else:
-        hp = h + (-h) % block
-        wp = w + (-w) % block
-        coeffs = _transform_coefficients(payload, n, hp, wp, block, mode)
+        # Rebuilt from the header alone -- nothing about the band layout is read
+        # from the stream, exactly as with the entropy contexts.
+        plan = _resolve_plan(
+            Projection(projection_code), BlockMode(block_mode_code), block, h, w
+        )
+        coeffs = _transform_coefficients(payload, n, plan, mode)
         residuals = np.empty((n, h, w), dtype=np.int64)
         for t in range(n):
-            residuals[t] = unpad_from_blocks(inverse_transform_blocks(coeffs[t], block), (h, w))
+            residuals[t] = unpad_from_blocks(inverse_transform_plan(coeffs[t], plan), (h, w))
 
     return inverse_temporal(residuals, mode).astype(dtype)
 
 
-def _entropy_bound_bits(arr: np.ndarray, block: int, mode: TemporalMode) -> float:
+def _entropy_bound_bits(arr: np.ndarray, plan: BlockPlan, mode: TemporalMode) -> float:
     """Bucket-model entropy of the coefficients the transform mode would actually code.
 
     Diagnostic only. Skipped blocks and container headers are excluded, so the
@@ -351,11 +437,10 @@ def _entropy_bound_bits(arr: np.ndarray, block: int, mode: TemporalMode) -> floa
     residuals = forward_temporal(arr, mode)
     n = arr.shape[0]
     coeffs = np.stack(
-        [transform_blocks(pad_to_blocks(residuals[t], block)[0], block) for t in range(n)]
+        [transform_plan(pad_to_plan(residuals[t], plan)[0], plan) for t in range(n)]
     )
-    _, hp, wp = coeffs.shape
-    contexts, n_contexts = _build_contexts(n, hp, wp, block, mode)
-    keep = _significant_mask(_skip_flags(coeffs, block), coeffs.shape, block).reshape(-1)
+    contexts, n_contexts = _build_contexts(plan, n, mode)
+    keep = _significant_mask(_skip_flags(coeffs, plan), plan, n).reshape(-1)
     return entropy.estimate_entropy_bits(coeffs.reshape(-1)[keep], contexts[keep], n_contexts)
 
 
@@ -365,6 +450,8 @@ def roundtrip(
     block: int = 8,
     mode: TemporalMode = TemporalMode.DIFFERENCE,
     coding: CodingMode | None = None,
+    projection: Projection = Projection.GENERIC,
+    block_mode: BlockMode = BlockMode.FIXED,
     verify: bool = True,
 ) -> LosslessResult:
     """Encode, decode, and verify bit-exactness in one call.
@@ -374,9 +461,18 @@ def roundtrip(
     a master that is "almost" lossless is not a master.
     """
     arr = _as_frames(frames)
+    plan = _resolve_plan(projection, block_mode, block, arr.shape[1], arr.shape[2])
 
     t0 = time.perf_counter()
-    bitstream, sizes = encode_frames(arr, block=block, mode=mode, coding=coding, return_sizes=True)
+    bitstream, sizes = encode_frames(
+        arr,
+        block=block,
+        mode=mode,
+        coding=coding,
+        projection=projection,
+        block_mode=block_mode,
+        return_sizes=True,
+    )
     t1 = time.perf_counter()
     decoded = decode_frames(bitstream)
     t2 = time.perf_counter()
@@ -391,7 +487,7 @@ def roundtrip(
             "The master path must never lose a bit."
         )
 
-    bound = _entropy_bound_bits(arr, block, mode)
+    bound = _entropy_bound_bits(arr, plan, mode)
 
     return LosslessResult(
         bitstream=bitstream,
@@ -402,6 +498,9 @@ def roundtrip(
         block=block,
         mode=mode,
         coding=CodingMode(bitstream[struct.calcsize("<6sBBBB")]),
+        projection=projection,
+        block_mode=block_mode,
+        plan=plan,
         bit_exact=bool(exact),
         encode_seconds=t1 - t0,
         decode_seconds=t2 - t1,

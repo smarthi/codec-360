@@ -6,8 +6,10 @@ the design rests on.
 
 `README.md` is the companion *results* document — what the measured numbers are
 and what they mean. `DECISIONS.md` records why each choice was made and what was
-measured to justify it. This document is the *what*: enough detail to
-reimplement either path from scratch and produce byte-identical output.
+measured to justify it. `JACOBIAN_EXPERIMENTS.md` covers the three
+geometry-driven encoding stages and what each was worth. This document is the
+*what*: enough detail to reimplement either path from scratch and produce
+byte-identical output.
 
 **Reading order.** Section 1 is a summary for reviewers who want the shape of
 the thing and the status of each claim. Sections 2–5 are the specification
@@ -19,7 +21,8 @@ on real synthetic content, with fixed seeds — none are illustrative-only.
 Regenerate them with:
 
 ```bash
-python scripts/make_figures.py            # -> docs/figures/
+python scripts/make_figures.py                       # -> docs/figures/ 01-08
+python scripts/run_jacobian_report.py --figures      # -> docs/figures/ 09-11
 ```
 
 ---
@@ -372,6 +375,44 @@ Replication rather than zero padding: a zero pad would inject a large artificial
 edge into the boundary blocks and cost real bits. The unpadded `(H, W)` travels
 in the container header, so the decoder crops after inverting.
 
+#### 4.3.1 Block geometry (normative)
+
+Blocks need not be square. `bh` and `bw` are independent powers of two, and the
+separable transform above applies unchanged — rows at length `bw`, then columns
+at length `bh`. A length-1 axis is the identity, which the butterfly loop
+produces without a special case, so `1 x 64` is legal and means "no vertical
+transform".
+
+With `blocks = 0` the plan is a single band of `B x B` and everything is as
+before. With `blocks = 1` the plan is computed as follows, identically on both
+sides:
+
+```
+1. shapes = [(B, B), (B/2, 2B), (B/4, 4B), ..., (1, B^2)]
+     -- constant area B^2, both axes powers of two.
+2. If projection != EQUIRECT: return one band of (B, B) covering
+     Hp = ceil(H/B)*B rows, with Wp = ceil(W/B)*B.        (see below)
+3. Otherwise, for each group g of B consecutive rows of Hp = ceil(H/B)*B:
+     r     = min(B*g + B/2 - 0.5, H - 1)
+     theta = (r + 0.5) * pi / H
+     target = W / (2 * H * sin(theta))
+     pick the shape minimising |log2(bw/bh) - log2(target)|
+4. Merge consecutive groups with equal shapes into bands.
+5. Wp = ceil(W / max_bands(bw)) * max_bands(bw).
+```
+
+Row groups are `B` rows tall and every candidate `bh` divides `B`, so each band
+height is an exact multiple of its own `bh` and the bands tile with no per-band
+padding. No block crosses a band boundary, so each band inverts independently
+and exactly — anisotropy cannot affect invertibility, only rate.
+
+`target` is the footprint aspect ratio derived in §3.2: it is the `bw/bh` that
+makes a block cover an approximately isotropic patch of the *sphere* rather than
+of the pixel grid. Step 2 declines the whole thing for the cubemap on purpose;
+its stretch is bounded at 1.71:1 but its principal axis rotates across a face, so
+no axis-aligned shape tracks it. Measurements for all of this are in
+`JACOBIAN_EXPERIMENTS.md`.
+
 ### 4.4 Context model
 
 The entropy coder conditions on the coefficient's **subband level** crossed with
@@ -395,6 +436,12 @@ giving `n_levels = log2(B) + 1 = 4` levels with 1, 3, 12, and 48 coefficients
 each. Frame 0 uses contexts `0 .. n_levels-1`; frames `1..T-1` use
 `n_levels .. 2*n_levels-1`. So `n_contexts` is `n_levels` for `INTRA` or `T == 1`,
 and `2 * n_levels` otherwise.
+
+For a non-square block the cap is `log2(max(bh, bw))`, so a `1 x 64` band reaches
+level 6 where an `8 x 8` band stops at 3. With an anisotropic plan `n_levels` is
+the maximum over all bands, and bands that never reach the finer levels leave
+those probability tables empty — a few zero bytes after zlib, and nothing at all
+in the coded stream.
 
 The intra and difference frames get **disjoint** context ranges because their
 coefficient magnitude distributions differ by orders of magnitude; sharing tables
@@ -577,20 +624,30 @@ entropy coder then has to pay for them.
 offset  size  field         notes
 ------  ----  ------------  ---------------------------------------------
      0     6  magic         b"C360M1"
-     6     1  version       2
+     6     1  version       3
      7     1  dtype         0 = uint8, 1 = uint16
-     8     1  block         B, spatial transform block size
+     8     1  block         B, base spatial transform block size
      9     1  mode          0 = INTRA, 1 = DIFFERENCE
     10     1  coding        0 = TRANSFORM, 1 = BYPASS, 2 = STORED
-    11     4  n_frames      uint32
-    15     4  height        uint32, unpadded
-    19     4  width         uint32, unpadded
-    23     4  payload_len   uint32
-    27   ...  payload
+    11     1  projection    0 = GENERIC, 1 = EQUIRECT, 2 = CUBEMAP
+    12     1  blocks        0 = FIXED (B x B), 1 = ANISOTROPIC bands
+    13     4  n_frames      uint32
+    17     4  height        uint32, unpadded
+    21     4  width         uint32, unpadded
+    25     4  payload_len   uint32
+    29   ...  payload
 ```
 
-Header is 27 bytes, struct format `<6sBBBBBIIII`. A decoder must reject a
+Header is 29 bytes, struct format `<6sBBBBBBBIIII`. A decoder must reject a
 mismatched magic or version.
+
+`projection` and `blocks` are the only inputs to the block geometry, and they
+matter only for `TRANSFORM` — the other two coding modes have no blocks. With
+`blocks = 1` the decoder recomputes the per-latitude-band block shapes from
+`(projection, height, width, block)` by the procedure in §4.3.1; nothing about
+the band layout is transmitted, for the same reason nothing about the context
+model is (§4.4). Version 2 streams are not accepted: the field layout shifted,
+and silently misreading a header is worse than refusing it.
 
 Payload by coding mode:
 
@@ -606,38 +663,42 @@ amortised over all frames.
 A worked example — one 256×128 Perlin equirect frame, `INTRA`, `TRANSFORM`:
 
 ```
-header  : 433336304d31 02 00 08 00 00  01000000 80000000 00010000 bf550000
-          "C360M1"    v2 u8 B=8 intra transform
-                                       T=1      H=128    W=256    21951 bytes
+header  : 433336304d31 03 00 08 00 00 00 00  01000000 80000000 00010000 b0540000
+          "C360M1"    v3 u8 B=8 intra tf gen fixed
+                                                   T=1      H=128    W=256   21680 B
 payload : 2b000000 "C360E2" ...   43 bytes of flags
-          "C360E1" ...            21904 bytes of coefficients
-total   : 21978 bytes
+          "C360E1" ...            21633 bytes of coefficients
+total   : 21709 bytes
 ```
 
 ### 4.9 Decoder algorithm
 
 ```
-1. Parse the 27-byte header; reject on magic or version mismatch.
+1. Parse the 29-byte header; reject on magic or version mismatch.
 2. If coding == STORED: reinterpret payload as dtype, reshape (T, H, W), done
    apart from step 7.
 3. If coding == BYPASS:
      a. rebuild bypass contexts from (T, H, W, mode)
      b. residuals = decode_direct(payload, contexts, n_contexts)
 4. If coding == TRANSFORM:
-     a. Hp = H + (-H) % B;  Wp = W + (-W) % B
-     b. read flag_len; rebuild flag contexts from (T, (Hp/B)*(Wp/B), mode)
+     a. rebuild the block plan from (projection, blocks, B, H, W)  -> bands,
+        padded (Hp, Wp).  With blocks == 0 this is one band of B x B and
+        Hp = H + (-H) % B, Wp = W + (-W) % B.
+     b. read flag_len; rebuild flag contexts from (T, n_blocks(plan), mode)
      c. flags = decode_direct(...)
-     d. expand flags to a per-coefficient boolean mask
-     e. rebuild coefficient contexts from (T, Hp, Wp, B, mode); select by mask
+     d. expand flags to a per-coefficient boolean mask, band by band
+     e. rebuild coefficient contexts from (plan, T, mode); select by mask
      f. values = decode_values(...); scatter into a zero array of (T, Hp, Wp)
-     g. per frame: inverse WHT (columns then rows), then crop to (H, W)
+     g. per frame, per band: inverse WHT (columns then rows) at that band's
+        (bh, bw); then crop the frame to (H, W)
 5. Reconstruct frames: inverse_temporal(residuals, mode).
 6. Cast to dtype.
 7. Return (T, H, W).
 ```
 
-Steps 4b–4e are the reason the context model is free: every context array is
-recomputed from header fields, never read from the stream.
+Steps 4a–4e are the reason both the context model and the block geometry are
+free: every one of those arrays is recomputed from header fields, never read
+from the stream.
 
 ### 4.10 Conformance requirements
 
@@ -662,6 +723,8 @@ failure is loud by design: a master that is "almost" lossless is not a master.
 ```
 image (H, W)
   |
+  |-- Jacobian pre-warp                               [optional; 0 bits; LOSSY]
+  |
   |-- tile into (n_blocks, n) vectors, n = th*tw, edge-padded
   |
   |-- subtract per-block mean, rounded to float16     [side info: 16 bits/block]
@@ -670,9 +733,12 @@ image (H, W)
   |
   |-- fit quantizer range                             [side info: 0-32 bits/block]
   |
-  |-- uniform quantize to `bits`                      [payload: bits/sample]
+  |-- uniform quantize to `bits`, or to per-block     [payload: bits/sample]
+  |   widths from a geometric allocator               [optional; 0 bits]
   |
   |-- dequantize, inverse rotation, add back the mean
+  |
+  |-- inverse pre-warp                                [if pre-warped]
   |
   v
 reconstruction + (ratio, error) pair
@@ -682,6 +748,12 @@ reconstruction + (ratio, error) pair
 bit-width and the same side-information budget. The pairing is built into
 `compare_bitwidths` rather than bolted on afterwards, because a
 rate-distortion number without its baseline is not a result.
+
+The two optional geometric stages are both off by default and both cost zero
+bits, being derived from the projection and frame size. The pre-warp is the only
+stage in either path that is **not** a bijection even before quantization, which
+is why it exists here and can never be moved to the master path. Specification
+and measurements for both: `JACOBIAN_EXPERIMENTS.md`.
 
 ### 5.2 Blocking and DC removal
 

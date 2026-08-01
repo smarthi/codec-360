@@ -84,6 +84,18 @@ class QuantParams:
     hi: np.ndarray
     spec: QuantSpec
     n_blocks: int
+    #: Levels available to each block, shape (n_blocks, 1). ``None`` means every
+    #: block gets ``spec.n_levels``, which is the flat-allocation default. A rate
+    #: allocator fills this in to give blocks different bit-widths; see
+    #: ``codec360.proxy.allocation``. Nothing about it is transmitted -- it is
+    #: derived from geometry both sides already know.
+    per_block_levels: np.ndarray | None = None
+
+    @property
+    def levels(self) -> np.ndarray:
+        if self.per_block_levels is None:
+            return np.array([[self.spec.n_levels]], dtype=np.int64)
+        return self.per_block_levels
 
     @property
     def delta(self) -> np.ndarray:
@@ -91,7 +103,7 @@ class QuantParams:
         hi = self.hi.astype(np.float64)
         span = hi - lo
         # A constant block has zero span; any positive step reproduces it exactly.
-        return np.where(span > 0, span / (self.spec.n_levels - 1), 1.0)
+        return np.where(span > 0, span / (self.levels - 1), 1.0)
 
     def side_info_bits(self) -> float:
         """Bits needed to transmit the ranges, counted in every reported ratio."""
@@ -102,12 +114,28 @@ class QuantParams:
         return 32.0                            # one global pair
 
 
-def fit_quantizer(blocks: np.ndarray, spec: QuantSpec) -> QuantParams:
-    """Choose quantizer ranges for ``blocks`` of shape (n_blocks, n)."""
+def fit_quantizer(
+    blocks: np.ndarray, spec: QuantSpec, *, bits_per_block: np.ndarray | None = None
+) -> QuantParams:
+    """Choose quantizer ranges for ``blocks`` of shape (n_blocks, n).
+
+    ``bits_per_block`` overrides ``spec.bits`` on a per-block basis. It changes
+    only how finely each block's range is subdivided -- the range itself, and
+    therefore the side-info cost, is unaffected.
+    """
     b = np.asarray(blocks, dtype=np.float64)
     if b.ndim != 2:
         raise ValueError(f"expected (n_blocks, n), got {b.shape}")
     n_blocks, n = b.shape
+
+    levels = None
+    if bits_per_block is not None:
+        bpb = np.asarray(bits_per_block, dtype=np.int64).reshape(-1)
+        if bpb.size != n_blocks:
+            raise ValueError(f"bits_per_block has {bpb.size} entries for {n_blocks} blocks")
+        if bpb.min() < 1 or bpb.max() > 16:
+            raise ValueError(f"per-block bits must be in [1, 16], got [{bpb.min()}, {bpb.max()}]")
+        levels = (np.int64(1) << bpb).reshape(-1, 1)
 
     if spec.range_mode == "per_block":
         lo = b.min(axis=1, keepdims=True)
@@ -124,7 +152,11 @@ def fit_quantizer(blocks: np.ndarray, spec: QuantSpec) -> QuantParams:
         hi = np.array([[mean + spec.clip_sigma * std]])
 
     return QuantParams(
-        lo=lo.astype(np.float16), hi=hi.astype(np.float16), spec=spec, n_blocks=n_blocks
+        lo=lo.astype(np.float16),
+        hi=hi.astype(np.float16),
+        spec=spec,
+        n_blocks=n_blocks,
+        per_block_levels=levels,
     )
 
 
@@ -132,11 +164,11 @@ def quantize(blocks: np.ndarray, params: QuantParams) -> tuple[np.ndarray, float
     """Quantize to integer indices. Returns (indices, fraction of clipped samples)."""
     b = np.asarray(blocks, dtype=np.float64)
     lo = params.lo.astype(np.float64)
-    levels = params.spec.n_levels
+    top = params.levels - 1
 
     idx = np.rint((b - lo) / params.delta)
-    clipped = float(np.count_nonzero((idx < 0) | (idx > levels - 1)) / b.size)
-    return np.clip(idx, 0, levels - 1).astype(np.int64), clipped
+    clipped = float(np.count_nonzero((idx < 0) | (idx > top)) / b.size)
+    return np.clip(idx, 0, top).astype(np.int64), clipped
 
 
 def dequantize(indices: np.ndarray, params: QuantParams) -> np.ndarray:
