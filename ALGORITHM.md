@@ -606,6 +606,17 @@ the mode unspecified simply skips it.
 observation — the bitstream can never exceed the raw sample bytes plus the
 27-byte header.
 
+**The block geometry is raced on the same grounds.** Anisotropic latitude bands
+(§4.3.1) are not universally a win either: on near-Nyquist content a long `2x32`
+block spans many sign changes where a square `8x8` spans few, and forcing the
+anisotropic plan there inflates the checkerboard frame by 12.7% in `TRANSFORM`
+mode. So `TRANSFORM` is coded under both `blocks = 0` and `blocks = 1` and the
+smaller wins, with the winning value written to the header. This is the default
+(`block_mode=None`); passing an explicit `BlockMode` forces one, which is what
+the measurement tables in `JACOBIAN_EXPERIMENTS.md` do. For any projection other
+than equirect both settings yield the identical uniform plan, so the race costs
+one redundant encode and changes nothing.
+
 Cost of the search: a few milliseconds of extra encode time and one header byte.
 Benefit: the guarantee, plus a per-content readout of when the transform is
 actually earning its place. `encode_frames(..., return_sizes=True)` reports the

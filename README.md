@@ -39,7 +39,7 @@ what it means. Two companions:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m pytest tests -q          # 272 tests, ~3s
+.venv/bin/python -m pytest tests -q          # 281 tests, ~5s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
 .venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
 .venv/bin/python scripts/run_jacobian_report.py --figures   # the geometry experiments
@@ -76,7 +76,7 @@ codec360/
 scripts/run_report.py            Step 4: everything, end to end
 scripts/make_figures.py          the figures in the docs, all from real runs
 scripts/run_jacobian_report.py   the three geometry experiments, tables + figures
-tests/                   272 tests
+tests/                   281 tests
 docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
@@ -123,9 +123,9 @@ actually assume — not a smaller pixel count.
 | gradient | equirect | 4.69x | 1.705 | TRANSFORM | YES |
 | gradient | cubemap | 4.18x | 1.914 | TRANSFORM | YES |
 | checker | equirect | 7.96x | 1.005 | BYPASS | YES |
-| checker | cubemap | 7.95x | 1.006 | BYPASS | YES |
-| perlin | equirect | 1.86x | 4.296 | TRANSFORM | YES |
-| perlin | cubemap | 1.74x | 4.586 | TRANSFORM | YES |
+| checker | cubemap | 7.95x | 1.007 | BYPASS | YES |
+| perlin | equirect | 1.86x | 4.297 | TRANSFORM | YES |
+| perlin | cubemap | 1.74x | 4.587 | TRANSFORM | YES |
 | 48-frame sequence, intra | equirect | 1.87x | 4.289 | TRANSFORM | YES |
 | 48-frame sequence, differenced | equirect | **58.18x** | 0.138 | TRANSFORM | YES |
 

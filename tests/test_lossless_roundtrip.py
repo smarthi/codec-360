@@ -385,3 +385,80 @@ def test_block_aspect_follows_the_latitude_it_was_derived_from():
     middle = next(b for b in plan.bands if b.row_start <= 256 < b.row_stop)
     assert middle.aspect == 1.0
     assert plan.bands[0].aspect == plan.bands[-1].aspect > 1.0
+
+
+# --------------------------------------------------------------------------
+# The block-geometry race
+# --------------------------------------------------------------------------
+
+def test_anisotropic_blocks_can_lose_on_near_nyquist_content():
+    """Pins the reason the geometry needs a race at all.
+
+    Anisotropic bands are not universally a win. A 2x32 block laid across
+    near-Nyquist content spans many sign changes where a square 8x8 spans few, so
+    forcing the anisotropic plan there *inflates* the stream. This is the exact
+    shape of the argument that already justifies racing the coding modes.
+
+    Asserting the loss rather than hiding it: if a future change makes
+    anisotropic universally better this test should fail and be deleted, not
+    quietly relaxed.
+    """
+    frame = _equirect("checker", (512, 256))
+    forced = {
+        bm: len(
+            encode_frames(
+                frame,
+                mode=TemporalMode.INTRA,
+                coding=CodingMode.TRANSFORM,
+                projection=Projection.EQUIRECT,
+                block_mode=bm,
+            )
+        )
+        for bm in BlockMode
+    }
+    assert forced[BlockMode.ANISOTROPIC] > forced[BlockMode.FIXED], forced
+
+
+@pytest.mark.parametrize("name", FRAME_TYPES)
+def test_block_mode_race_never_loses_to_either_forced_mode(name):
+    """``block_mode=None`` must be no worse than whichever mode would have won."""
+    frame = _equirect(name, (512, 256))
+    raced = len(
+        encode_frames(frame, mode=TemporalMode.INTRA, projection=Projection.EQUIRECT)
+    )
+    for bm in BlockMode:
+        forced = len(
+            encode_frames(
+                frame, mode=TemporalMode.INTRA, projection=Projection.EQUIRECT, block_mode=bm
+            )
+        )
+        assert raced <= forced, f"{name}: raced {raced} > forced {bm.name} {forced}"
+
+
+def test_race_reports_the_geometry_that_actually_won():
+    """``LosslessResult.block_mode`` must reflect the header, not the request."""
+    result = roundtrip(
+        _equirect("checker", (512, 256)),
+        mode=TemporalMode.INTRA,
+        projection=Projection.EQUIRECT,
+    )
+    assert result.bit_exact
+    # The checkerboard picks BYPASS, which has no blocks; whichever geometry byte
+    # is written, the decoder must agree and the plan must match it.
+    assert result.block_mode is BlockMode(result.bitstream[10 + 2])
+    assert result.plan.is_uniform == (result.block_mode is BlockMode.FIXED)
+
+
+@pytest.mark.parametrize("projection", [Projection.GENERIC, Projection.CUBEMAP])
+def test_race_is_free_for_non_equirect_projections(projection):
+    """Both geometries collapse to the same uniform plan off equirect."""
+    frame = _equirect("perlin", (128, 64))
+    sizes = {
+        bm: len(
+            encode_frames(
+                frame, mode=TemporalMode.INTRA, projection=projection, block_mode=bm
+            )
+        )
+        for bm in BlockMode
+    }
+    assert sizes[BlockMode.FIXED] == sizes[BlockMode.ANISOTROPIC]

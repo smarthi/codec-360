@@ -619,3 +619,49 @@ def test_the_pre_warp_is_never_reachable_from_the_master_path():
     importlib.import_module("codec360.lossless")
     assert "codec360.proxy.prewarp" not in sys.modules
     assert not any(m.startswith("codec360.proxy") for m in sys.modules)
+
+
+def test_index_entropy_respects_per_block_alphabets():
+    """Variable bit-widths must be histogrammed per width, not pooled.
+
+    Index 3 out of 4 levels and index 3 out of 32 are different symbols. Pooling
+    them mixes distributions of different support and overstates the entropy,
+    which would understate the allocated arm's ratio and bias a matched-budget
+    comparison against the very thing being evaluated.
+    """
+    from codec360.projections import Projection
+    from codec360.proxy.allocation import jacobian_allocation
+    from codec360.proxy.codec import _index_entropy_bits, image_to_vectors, quantize_vectors
+
+    w, h = 256, 128
+    frame = projections.render_equirect(spherical.perlin_sphere(), w, h).astype(float)
+    alloc = jacobian_allocation(Projection.EQUIRECT, h, w, 4)
+    vectors, _ = image_to_vectors(frame)
+    vq = quantize_vectors(vectors, bits=4, rotate=False, bits_per_block=alloc.bits)
+
+    grouped = _index_entropy_bits(vq.indices, vq.n_levels, alloc.bits)
+    pooled = _index_entropy_bits(vq.indices, vq.n_levels)
+    assert grouped < pooled, (grouped, pooled)
+
+    # Independent recomputation of the grouped model.
+    expected = 0.0
+    bits = np.asarray(alloc.bits).reshape(-1)
+    for b in np.unique(bits):
+        sel = vq.indices[bits == b].ravel()
+        hist = np.bincount(sel, minlength=1 << int(b)).astype(float)
+        p = hist[hist > 0] / hist.sum()
+        expected += hist.sum() * float(-(p * np.log2(p)).sum())
+    assert grouped == pytest.approx(expected)
+
+
+def test_flat_allocation_entropy_is_unchanged_by_the_grouping():
+    """With one width everywhere the grouped model must reduce to the old one."""
+    from codec360.proxy.codec import _index_entropy_bits, image_to_vectors, quantize_vectors
+
+    frame = projections.render_equirect(spherical.perlin_sphere(), 128, 64).astype(float)
+    vectors, _ = image_to_vectors(frame)
+    vq = quantize_vectors(vectors, bits=4, rotate=False)
+    flat = np.full(vectors.shape[0], 4, dtype=np.int64)
+    assert _index_entropy_bits(vq.indices, vq.n_levels, flat) == pytest.approx(
+        _index_entropy_bits(vq.indices, vq.n_levels)
+    )

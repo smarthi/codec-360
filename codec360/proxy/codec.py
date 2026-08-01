@@ -245,11 +245,34 @@ class ProxyResult:
         )
 
 
-def _index_entropy_bits(indices: np.ndarray, n_levels: int) -> float:
-    hist = np.bincount(np.asarray(indices).ravel(), minlength=n_levels).astype(np.float64)
-    total = hist.sum()
-    p = hist[hist > 0] / total
-    return float(total * -(p * np.log2(p)).sum())
+def _index_entropy_bits(
+    indices: np.ndarray, n_levels: int, bits_per_block: np.ndarray | None = None
+) -> float:
+    """Zeroth-order entropy of the quantizer indices, in bits.
+
+    When a rate allocator gives blocks different widths the indices no longer
+    share an alphabet -- index 3 out of 4 levels and index 3 out of 32 mean
+    different things -- so blocks are histogrammed per width group and the
+    entropies summed. Pooling them into one histogram instead mixes distributions
+    of different support and *overstates* the entropy by 8-17% on a
+    Jacobian-allocated frame, which would understate that arm's ratio and quietly
+    bias a matched-budget comparison against it.
+    """
+    idx = np.asarray(indices)
+
+    def entropy_of(sel: np.ndarray, levels: int) -> float:
+        hist = np.bincount(sel.ravel(), minlength=levels).astype(np.float64)
+        total = hist.sum()
+        if total == 0:
+            return 0.0
+        p = hist[hist > 0] / total
+        return float(total * -(p * np.log2(p)).sum())
+
+    if bits_per_block is None:
+        return entropy_of(idx, n_levels)
+
+    bpb = np.asarray(bits_per_block, dtype=np.int64).reshape(-1)
+    return float(sum(entropy_of(idx[bpb == b], 1 << int(b)) for b in np.unique(bpb)))
 
 
 def proxy_roundtrip(
@@ -313,7 +336,9 @@ def proxy_roundtrip(
         payload_bits=vq.payload_bits,
         side_info_bits=vq.side_info_bits,
         raw_bits=float(8.0 * n_samples),
-        index_entropy_bits=_index_entropy_bits(vq.indices, vq.n_levels),
+        index_entropy_bits=_index_entropy_bits(
+            vq.indices, vq.n_levels, None if allocation is None else allocation.bits
+        ),
         clipped_fraction=vq.clipped_fraction,
         error=error_stats(reference, recon_image, peak=peak, weights=weights),
         delta_max=vq.delta_max,

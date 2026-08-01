@@ -346,7 +346,7 @@ def encode_frames(
     mode: TemporalMode = TemporalMode.DIFFERENCE,
     coding: CodingMode | None = None,
     projection: Projection = Projection.GENERIC,
-    block_mode: BlockMode = BlockMode.FIXED,
+    block_mode: BlockMode | None = None,
     return_sizes: bool = False,
 ) -> bytes | tuple[bytes, dict[str, int]]:
     """Encode integer frames losslessly. ``frames`` is (n, h, w) or (h, w).
@@ -354,6 +354,13 @@ def encode_frames(
     With ``coding=None`` (default) every applicable coding mode is tried and the
     smallest bitstream wins. Pass an explicit :class:`CodingMode` to force one,
     which is what the reporting script does to show what each mode costs.
+
+    ``block_mode=None`` (default) likewise races :class:`BlockMode.FIXED` against
+    :class:`BlockMode.ANISOTROPIC` and keeps the smaller, so choosing anisotropic
+    bands can never make a bitstream worse. Pass an explicit mode to force one,
+    which is what the Jacobian report does to show what the geometry is worth.
+    For any projection other than ``EQUIRECT`` both modes yield the identical
+    uniform plan, so the race is free there and the result is unchanged.
 
     ``projection`` and ``block_mode`` together select the spatial block geometry.
     They only affect ``TRANSFORM`` mode -- ``BYPASS`` and ``STORED`` have no
@@ -364,25 +371,39 @@ def encode_frames(
     residuals = forward_temporal(arr, mode)
     bps = arr.dtype.itemsize
     _, h, w = arr.shape
-    plan = _resolve_plan(projection, block_mode, block, h, w)
 
     candidates: dict[CodingMode, bytes] = {}
     wanted = [coding] if coding is not None else list(CodingMode)
+    block_modes = list(BlockMode) if block_mode is None else [block_mode]
 
-    def pack(cm: CodingMode, payload: bytes) -> bytes:
-        return _pack(arr, block, mode, cm, projection, block_mode, payload)
+    def pack(cm: CodingMode, bm: BlockMode, payload: bytes) -> bytes:
+        return _pack(arr, block, mode, cm, projection, bm, payload)
 
     for cm in wanted:
         if cm is CodingMode.TRANSFORM:
-            candidates[cm] = pack(cm, _transform_payload(residuals, plan, mode))
+            # Race the block geometries for the same reason the coding modes are
+            # raced: anisotropic bands are not universally a win either. On
+            # near-Nyquist content a long 2x32 block spans many sign changes where
+            # a square 8x8 spans few, and forcing ANISOTROPIC there costs 12.7% on
+            # the synthetic checkerboard. Today that is masked because such content
+            # picks BYPASS anyway, but that is the mode race saving it, not a
+            # property of the geometry -- so the geometry gets its own race.
+            best_bs = None
+            for bm in block_modes:
+                plan = _resolve_plan(projection, bm, block, h, w)
+                bs = pack(cm, bm, _transform_payload(residuals, plan, mode))
+                if best_bs is None or len(bs) < len(best_bs):
+                    best_bs = bs
+            candidates[cm] = best_bs
         elif cm is CodingMode.BYPASS:
             if _bypass_alphabet(bps)[0] == 0:
                 if coding is not None:
                     raise ValueError("bypass mode is only available for 8-bit samples")
                 continue
-            candidates[cm] = pack(cm, _bypass_payload(residuals, mode, bps))
+            # No blocks exist in this mode, so the header's block byte is inert.
+            candidates[cm] = pack(cm, block_modes[0], _bypass_payload(residuals, mode, bps))
         elif cm is CodingMode.STORED:
-            candidates[cm] = pack(cm, arr.tobytes())
+            candidates[cm] = pack(cm, block_modes[0], arr.tobytes())
 
     best = min(candidates.items(), key=lambda kv: len(kv[1]))[1]
     if return_sizes:
@@ -451,7 +472,7 @@ def roundtrip(
     mode: TemporalMode = TemporalMode.DIFFERENCE,
     coding: CodingMode | None = None,
     projection: Projection = Projection.GENERIC,
-    block_mode: BlockMode = BlockMode.FIXED,
+    block_mode: BlockMode | None = None,
     verify: bool = True,
 ) -> LosslessResult:
     """Encode, decode, and verify bit-exactness in one call.
@@ -459,9 +480,11 @@ def roundtrip(
     Raises :class:`AssertionError` when ``verify`` is set and reconstruction is
     not bit-identical. Failing loudly here is the entire contract of this path:
     a master that is "almost" lossless is not a master.
+
+    ``block_mode=None`` races the block geometries; the mode that won is read
+    back off the header rather than assumed, the same way ``coding`` is.
     """
     arr = _as_frames(frames)
-    plan = _resolve_plan(projection, block_mode, block, arr.shape[1], arr.shape[2])
 
     t0 = time.perf_counter()
     bitstream, sizes = encode_frames(
@@ -487,6 +510,10 @@ def roundtrip(
             "The master path must never lose a bit."
         )
 
+    # Which geometry actually won, taken from the stream rather than assumed --
+    # with block_mode=None the encoder may have picked either.
+    chosen_block_mode = BlockMode(bitstream[struct.calcsize("<6sBBBBBB")])
+    plan = _resolve_plan(projection, chosen_block_mode, block, arr.shape[1], arr.shape[2])
     bound = _entropy_bound_bits(arr, plan, mode)
 
     return LosslessResult(
@@ -499,7 +526,7 @@ def roundtrip(
         mode=mode,
         coding=CodingMode(bitstream[struct.calcsize("<6sBBBB")]),
         projection=projection,
-        block_mode=block_mode,
+        block_mode=chosen_block_mode,
         plan=plan,
         bit_exact=bool(exact),
         encode_seconds=t1 - t0,
