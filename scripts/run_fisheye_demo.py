@@ -192,11 +192,18 @@ def section_lossless(frames: np.ndarray) -> dict:
     print("      forecast is now measured rather than asserted -- and it turns out to have")
     print("      been understating the problem.")
 
+    # Only encoders that survived their own decode-back check are comparable; a
+    # lossy ratio plotted beside verified-lossless ones is the wrong comparison.
+    baselines = {r.name: r.compression_ratio for r in ff if r.usable_as_lossless_baseline}
+    baselines.update({r.name: r.compression_ratio for r in gen})
+    baselines["codec-360 master path"] = ours
+
     return {
         "intra": temporal[TemporalMode.INTRA].compression_ratio,
         "difference": ours,
         "best_generic": best_generic,
         "best_video": best_video,
+        "baselines": baselines,
         "all_exact": all(temporal[m].bit_exact for m in TemporalMode),
     }
 
@@ -305,64 +312,287 @@ def section_temporal(frames: np.ndarray) -> None:
 # Figures
 # --------------------------------------------------------------------------
 
-def make_figures(frames, model, weights, results, out_dir: Path) -> None:
+# Two-series arms keep the repo's existing meaning (make_figures.py): blue is the
+# naive/baseline arm, red the rotated one. The three-projection trio adds orange.
+# Both sets were checked with the palette validator rather than eyeballed --
+# the obvious blue/red/green trio FAILS, green vs red measuring dE 3.9 under
+# deuteranopia. blue/orange/red passes every check on all pairs.
+NAIVE = "#1f77b4"
+ROTATED = "#d62728"
+PROJECTION_COLOURS = {"equirect": "#1f77b4", "cubemap": "#ff7f0e", "fisheye": "#d62728"}
+HIGHLIGHT = "#d62728"
+NEUTRAL = "#9aa0a6"
+GRID = dict(alpha=0.25, lw=0.6)
+
+
+def _finish(ax, *, title=None, xlabel=None, ylabel=None, legend=False):
+    """Recessive grid and spines, per the house style in make_figures.py."""
+    if title:
+        ax.set_title(title, fontsize=10.5)
+    if xlabel:
+        ax.set_xlabel(xlabel, fontsize=9.5)
+    if ylabel:
+        ax.set_ylabel(ylabel, fontsize=9.5)
+    ax.grid(**GRID)
+    ax.set_axisbelow(True)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    if legend:
+        ax.legend(fontsize=8.5, frameon=False)
+
+
+def make_figures(frames, model, weights, results, lossless, out_dir: Path) -> None:
+    """Write the figures embedded in FISHEYE_DEMO.md.
+
+    Licence note, and it decides what goes in which file. Everything here is
+    computed from the *fitted lens model* and from *aggregate measurements* --
+    solid angles from (cx, cy, R, theta_max), compression ratios, PSNR numbers,
+    difference statistics. None of it reproduces pixels from the source frames,
+    so none of it is a derivative of the CC BY-NC-SA imagery and all of it can be
+    committed and rendered on GitHub.
+
+    The one exception is the annotated photograph, which plainly *is* a
+    derivative. It is written to a separate ``*_local.png`` name that .gitignore
+    excludes, so running this script never quietly adds NC-licensed content to
+    the repository.
+    """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     out_dir.mkdir(parents=True, exist_ok=True)
     mask = fisheye.disc_mask(model)
+    written = []
 
-    fig, axes = plt.subplots(1, 3, figsize=(16, 4.6))
-    axes[0].imshow(frames[0], cmap="gray", vmin=0, vmax=255)
-    circle = plt.Circle((model.cx, model.cy), model.radius, fill=False, color="tab:red", lw=1.5)
-    axes[0].add_patch(circle)
-    axes[0].plot([model.cx], [model.cy], "+", color="tab:red", ms=10)
-    axes[0].set_title(f"real fisheye frame + fitted disc\n{model.width}x{model.height}, "
-                      f"R={model.radius:.0f}px, residual {model.fit_residual:.2f}px")
+    # ---- 12: the lens geometry -------------------------------------------
+    # Sequential magnitude -> one perceptually-uniform hue ramp (magma, as used
+    # for the equirect density map in make_figures.py). The stretch-axis panel
+    # is the one place a cyclic map is correct rather than a rainbow: the value
+    # is an *axis* folded onto [-90, 90), so -90 and +90 are the same direction
+    # and the colormap has to wrap or it would invent a discontinuity.
+    fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.5))
+
+    density = np.where(mask, 1.0 / np.maximum(weights, 1e-30), np.nan)
+    im = axes[0].imshow(density, cmap="magma")
+    axes[0].set_title("sampling density (samples/sr)\nvaries only "
+                      f"{fisheye.density_stats(model).nonuniformity:.2f}x across the disc", fontsize=10.5)
     axes[0].axis("off")
+    fig.colorbar(im, ax=axes[0], fraction=0.046)
 
-    dens = np.where(mask, 1.0 / np.maximum(weights, 1e-30), np.nan)
-    im = axes[1].imshow(dens, cmap="magma")
-    axes[1].set_title("sampling density (samples/sr)\nvaries only 1.57x across the disc")
+    angle = np.where(mask, fisheye.principal_angle(model), np.nan)
+    im = axes[1].imshow(angle, cmap="twilight", vmin=-90, vmax=90)
+    axes[1].set_title("principal stretch axis (deg)\nrotates with azimuth, so no "
+                      "axis-aligned block tracks it", fontsize=10.5)
     axes[1].axis("off")
-    fig.colorbar(im, ax=axes[1])
+    fig.colorbar(im, ax=axes[1], fraction=0.046, ticks=[-90, -45, 0, 45, 90])
 
-    ang = np.where(mask, fisheye.principal_angle(model), np.nan)
-    im = axes[2].imshow(ang, cmap="twilight", vmin=-90, vmax=90)
-    axes[2].set_title("principal stretch axis (deg)\nrotates with azimuth -> no anisotropic blocks")
-    axes[2].axis("off")
-    fig.colorbar(im, ax=axes[2])
-    fig.tight_layout()
-    fig.savefig(out_dir / "12_fisheye_geometry.png", dpi=120)
+    # Both curves are dimensionless ratios, so they share one axis. A second
+    # y-scale here would be the classic dual-axis mistake.
+    frac = np.linspace(0.0, 1.0, 400)
+    theta = frac * model.theta_max
+    axes[2].plot(frac, np.sinc(theta / np.pi), "-", color=NAIVE, lw=2,
+                 label=r"solid angle per pixel  $\sin\theta/\theta$")
+    axes[2].plot(frac, 1.0 / np.sinc(theta / np.pi), "-", color=ROTATED, lw=2,
+                 label=r"footprint aspect  $\theta/\sin\theta$")
+    bound = model.aspect_max
+    axes[2].axhline(bound, ls="--", color=NEUTRAL, lw=1)
+    # Below the line, not above: above collides with the panel title.
+    axes[2].annotate(f"bounded at {bound:.3f}", xy=(0.30, bound), xytext=(0, -12),
+                     textcoords="offset points", fontsize=8.5, color="#444", va="top")
+    axes[2].axhline(1.0, ls=":", color=NEUTRAL, lw=1)
+    axes[2].set_xlim(0, 1)
+    _finish(axes[2], title="radial profiles (both dimensionless)",
+            xlabel="fraction of disc radius  r/R", ylabel="ratio", legend=True)
+
+    fig.suptitle("Equidistant fisheye geometry, from the disc fitted to a real frame", fontsize=12)
+    # Reserve headroom explicitly; the two-line panel titles otherwise run into it.
+    fig.tight_layout(rect=(0, 0, 1, 0.90))
+    path = out_dir / "12_fisheye_geometry.png"
+    fig.savefig(path, dpi=120)
     plt.close(fig)
+    written.append(path)
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, 4.6))
-    for rotate, style, colour, label in (
-        (True, "o-", "tab:red", "Hadamard-rotated"),
-        (False, "s--", "tab:blue", "naive (no rotation)"),
+    # ---- 13: how the three projections compare ---------------------------
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.5))
+
+    sizes = (64, 128, 256, 512, 1024, 2048)
+    equirect = [2.0 * h / np.pi for h in sizes]
+    cubemap = [
+        float(projections.cubemap_pixel_solid_angle(min(n, 512)).max()
+              / projections.cubemap_pixel_solid_angle(min(n, 512)).min())
+        for n in sizes
+    ]
+    fish = [model.nonuniformity] * len(sizes)
+    for label, series, marker in (
+        ("equirect (2H x H)", equirect, "o-"),
+        ("cubemap (6 x N^2)", cubemap, "s-"),
+        ("fisheye (180 deg)", fish, "^-"),
     ):
-        axes[0].plot(BIT_WIDTHS, [min(r.error.psnr_db, 120) for r in results[rotate]],
-                     style, color=colour, label=label)
-        axes[1].plot([r.compression_ratio for r in results[rotate]],
-                     [min(r.error.psnr_db, 120) for r in results[rotate]],
-                     style, color=colour, label=label)
+        axes[0].plot(sizes, series, marker, color=PROJECTION_COLOURS[label.split()[0]],
+                     lw=2, ms=6, label=label)
+    axes[0].set_xscale("log", base=2)
+    axes[0].set_yscale("log")
+    # Direct labels as well as the legend, so identity never rests on colour alone.
+    axes[0].annotate("unbounded:\ndoubles with resolution", xy=(sizes[-1], equirect[-1]),
+                     xytext=(-150, -8), textcoords="offset points", fontsize=8.5,
+                     color=PROJECTION_COLOURS["equirect"])
+    # Above the line, not below: below runs into the x tick labels.
+    axes[0].annotate(f"{model.nonuniformity:.2f}x, bounded at every resolution",
+                     xy=(sizes[1], fish[1]), xytext=(4, 10), textcoords="offset points",
+                     fontsize=8.5, color=PROJECTION_COLOURS["fisheye"])
+    axes[0].set_ylim(1, 3000)
+    _finish(axes[0], title="sampling non-uniformity vs resolution",
+            xlabel="resolution parameter", ylabel="max/min sampling density", legend=True)
+
+    # A dot plot, not bars. The range spans 100x so the axis has to be log, and a
+    # bar on a log axis encodes nothing -- its length depends on where the axis
+    # happens to start. A dot encodes position, which is what is being compared.
+    names = ["equirect\n512x256", "cubemap\n6x128²", "fisheye\n180 deg"]
+    aspects = [162.98, 1.72, model.aspect_max]
+    keys = ("equirect", "cubemap", "fisheye")
+    ypos = np.arange(len(names))[::-1]
+    for y, value, key in zip(ypos, aspects, keys):
+        axes[1].plot([1.0, value], [y, y], "-", color=PROJECTION_COLOURS[key], lw=1.2, alpha=0.35)
+        axes[1].plot([value], [y], "o", color=PROJECTION_COLOURS[key], ms=11)
+        axes[1].annotate(f"{value:.2f}:1", xy=(value, y), xytext=(12, 0),
+                         textcoords="offset points", va="center", fontsize=9.5, color="#333")
+    axes[1].axvline(1.0, ls=":", color=NEUTRAL, lw=1)
+    axes[1].annotate("1:1, isotropic", xy=(1.0, ypos[-1]), xytext=(3, -20),
+                     textcoords="offset points", fontsize=8.5, color="#555")
+    axes[1].set_xscale("log")
+    axes[1].set_xlim(0.8, 600)
+    axes[1].set_yticks(ypos)
+    axes[1].set_yticklabels(names)
+    axes[1].set_ylim(-0.6, len(names) - 0.4)
+    _finish(axes[1], title="worst pixel footprint aspect", xlabel="aspect ratio (log)")
+
+    fig.suptitle("Fisheye is the well-behaved projection -- and the cubemap case for block shape",
+                 fontsize=12)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    path = out_dir / "13_fisheye_projection_comparison.png"
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    written.append(path)
+
+    # ---- 14: the master path against the field ---------------------------
+    # Magnitude ranking, so one hue with the entity of interest highlighted --
+    # not seven categorical hues for what is a single measure.
+    fig, ax = plt.subplots(figsize=(9.5, 4.6))
+    entries = sorted(lossless["baselines"].items(), key=lambda kv: kv[1])
+    labels = [k for k, _ in entries]
+    values = [v for _, v in entries]
+    colours = [HIGHLIGHT if "codec-360" in k else NEUTRAL for k in labels]
+    bars = ax.barh(labels, values, color=colours, height=0.62)
+    for bar, value in zip(bars, values):
+        ax.annotate(f"{value:.2f}x", xy=(value, bar.get_y() + bar.get_height() / 2),
+                    xytext=(4, 0), textcoords="offset points",
+                    va="center", fontsize=9, color="#333")
+    ax.set_xlim(0, max(values) * 1.25)
+    _finish(ax, title="Lossless compression on real fisheye footage "
+                      "(all verified lossless)", xlabel="compression ratio")
+    # Point at our own bar by its real row index. Using 0 here would land on
+    # whichever codec happens to sort lowest, which is not the same thing.
+    ours_row = labels.index("codec-360 master path")
+    # Below-right: the row above carries its own value label, and the row below
+    # (zlib) has clear space past its bar.
+    ax.annotate("spatial prediction is\nthe missing stage",
+                xy=(lossless["difference"], ours_row), xytext=(78, -30),
+                textcoords="offset points", fontsize=9, color=HIGHLIGHT,
+                va="center", ha="left",
+                arrowprops=dict(arrowstyle="->", color=HIGHLIGHT, lw=1.2,
+                                connectionstyle="arc3,rad=0.25"))
+    fig.tight_layout()
+    path = out_dir / "14_fisheye_lossless.png"
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    written.append(path)
+
+    # ---- 15: the proxy path ----------------------------------------------
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.5))
+    for rotate, style, colour, label in (
+        (False, "s--", NAIVE, "naive (no rotation)"),
+        (True, "o-", ROTATED, "Hadamard-rotated"),
+    ):
+        psnr = [min(r.error.psnr_db, 120) for r in results[rotate]]
+        axes[0].plot(BIT_WIDTHS, psnr, style, color=colour, lw=2, ms=7, label=label)
+        axes[1].plot([r.compression_ratio for r in results[rotate]], psnr, style,
+                     color=colour, lw=2, ms=7, label=label)
     for ax, xlabel, title in (
-        (axes[0], "bits per dimension", "Proxy path on real fisheye footage"),
+        (axes[0], "bits per dimension", "PSNR vs bit-width, matched budgets"),
         (axes[1], "compression ratio (side info included)", "(ratio, error) operating points"),
     ):
-        ax.axhline(VISUALLY_LOSSLESS_DB, ls=":", c="k", lw=1, label="40 dB rule of thumb")
-        ax.set_xlabel(xlabel)
-        ax.set_ylabel("PSNR (dB)")
-        ax.set_title(title)
-        ax.grid(alpha=0.3)
-    axes[0].legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(out_dir / "13_fisheye_proxy.png", dpi=120)
+        ax.axhline(VISUALLY_LOSSLESS_DB, ls=":", color=NEUTRAL, lw=1.2)
+        ax.annotate("40 dB rule of thumb", xy=(0.02, VISUALLY_LOSSLESS_DB),
+                    xycoords=("axes fraction", "data"), xytext=(0, 4),
+                    textcoords="offset points", fontsize=8.5, color="#555")
+        _finish(ax, title=title, xlabel=xlabel, ylabel="PSNR (dB)")
+    axes[0].legend(fontsize=8.5, frameon=False)
+    gains = [r.error.psnr_db - n.error.psnr_db for r, n in zip(results[True], results[False])]
+    fig.suptitle("Proxy path on real footage: the rotation loses "
+                 f"{abs(np.mean(gains)):.2f} dB, replicating the synthetic result", fontsize=12)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    path = out_dir / "15_fisheye_proxy.png"
+    fig.savefig(path, dpi=120)
     plt.close(fig)
+    written.append(path)
 
-    print(f"\n  figures -> {out_dir}/12_fisheye_geometry.png, 13_fisheye_proxy.png")
-    print("  (gitignored: they are derived from CC BY-NC-SA source frames)")
+    # ---- 16: temporal redundancy -----------------------------------------
+    real = np.abs(np.diff(frames.astype(np.int64), axis=0)).ravel()
+    synth = np.abs(np.diff(
+        sequence.generate_equirect_sequence(
+            sequence.SequenceSpec(n_frames=frames.shape[0], equirect_size=(256, 128))
+        ).astype(np.int64), axis=0)).ravel()
+
+    fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.5))
+    changed = [100.0 * np.count_nonzero(synth) / synth.size,
+               100.0 * np.count_nonzero(real) / real.size]
+    bars = axes[0].bar(["synthetic\nharness", "FishEye8K\n(real)"], changed,
+                       color=[NEUTRAL, HIGHLIGHT], width=0.55)
+    for bar, value in zip(bars, changed):
+        axes[0].annotate(f"{value:.1f}%", xy=(bar.get_x() + bar.get_width() / 2, value),
+                         xytext=(0, 4), textcoords="offset points", ha="center",
+                         fontsize=10, color="#333")
+    axes[0].set_ylim(0, 100)
+    _finish(axes[0], title="samples changing between frames",
+            ylabel="% of samples")
+
+    # Survival curve: one axis, both series, no binning artefacts.
+    grid = np.arange(0, 41)
+    for values, colour, label in ((synth, NEUTRAL, "synthetic harness"),
+                                  (real, HIGHLIGHT, "FishEye8K (real)")):
+        surv = [100.0 * np.mean(values > t) for t in grid]
+        axes[1].plot(grid, surv, "-", color=colour, lw=2, label=label)
+    _finish(axes[1], title="how big those changes are",
+            xlabel=r"threshold $t$", ylabel=r"% of samples with $|\Delta| > t$", legend=True)
+
+    fig.suptitle("Temporal redundancy: the synthetic harness's biggest flattery", fontsize=12)
+    fig.tight_layout(rect=(0, 0, 1, 0.92))
+    path = out_dir / "16_fisheye_temporal.png"
+    fig.savefig(path, dpi=120)
+    plt.close(fig)
+    written.append(path)
+
+    print()
+    print("  committed figures (no source pixels -- model and measurements only):")
+    for path in written:
+        print(f"    {path}")
+
+    # ---- the one derivative work, kept out of the repo -------------------
+    fig, ax = plt.subplots(figsize=(6.2, 5.6))
+    ax.imshow(frames[0], cmap="gray", vmin=0, vmax=255)
+    ax.add_patch(plt.Circle((model.cx, model.cy), model.radius, fill=False,
+                            color=HIGHLIGHT, lw=1.6))
+    ax.plot([model.cx], [model.cy], "+", color=HIGHLIGHT, ms=11)
+    ax.set_title(f"fitted disc on a real frame\n{model.width}x{model.height}, "
+                 f"R={model.radius:.0f}px, residual {model.fit_residual:.2f}px", fontsize=10.5)
+    ax.set_xlim(0, model.width)
+    ax.set_ylim(model.height, 0)
+    ax.axis("off")
+    fig.tight_layout()
+    local = out_dir / "fisheye_frame_local.png"
+    fig.savefig(local, dpi=120)
+    plt.close(fig)
+    print(f"\n  not committed (derivative of CC BY-NC-SA imagery): {local}")
 
 
 # --------------------------------------------------------------------------
@@ -406,7 +636,7 @@ def main() -> int:
     section_temporal(frames)
 
     if args.figures:
-        make_figures(frames, model, weights, results, Path(args.out))
+        make_figures(frames, model, weights, results, lossless, Path(args.out))
 
     stats = fisheye.density_stats(model)
     gains = [

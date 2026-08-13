@@ -27,8 +27,13 @@ consequences, enforced rather than noted:
   Face cache on demand; the full corpus is 14.4 GB and the demo pulls eight
   files. A share-alike corpus vendored into a permissively-licensed prototype
   would be a licensing problem, not a convenience.
-- Figures 12 and 13 are derived works, so they are gitignored too. Run the demo
-  to regenerate them.
+- **The committed figures reproduce no source pixels.** Every one below is
+  computed from the *fitted lens model* — solid angles from `(cx, cy, R,
+  θ_max)` — or from *aggregate measurements* like compression ratios and PSNR
+  numbers. None of them is a derivative of the imagery, so all of them can be
+  committed and render here. The one figure that genuinely is a derivative,
+  the annotated photograph, is written to `docs/figures/fisheye_frame_local.png`
+  which `.gitignore` excludes; run `--figures` to produce it locally.
 - If you use this repo commercially, this demo is the one part you cannot run
   against this dataset.
 
@@ -68,14 +73,28 @@ two orders of magnitude worse than the one a camera actually produces.
 
 ![Fisheye geometry](docs/figures/12_fisheye_geometry.png)
 
-*(regenerate with `--figures`; not committed, see the licence note above)*
+Left, the sampling density over the disc: it falls as `sin θ/θ` from centre to
+rim and the whole span is 1.57x. Right, the two radial profiles on one axis —
+both are dimensionless ratios, so a second y-scale would be the dual-axis
+mistake rather than a convenience.
+
+How that compares to the projections this repo already handles:
+
+![Projection comparison](docs/figures/13_fisheye_projection_comparison.png)
+
+Equirect's non-uniformity is the only one that moves with resolution — it
+doubles every time you double `H`, which is why the left panel is a straight
+line on log-log. Cubemap and fisheye are flat because their bounds (`3√3` and
+`θ_max/sin θ_max`) do not depend on resolution at all.
 
 ### It still does not get anisotropic blocks
 
 The stretch is **radial**, so its principal axis rotates with azimuth — the
-pinwheel in the right-hand panel. Measured over the disc it spans the full
-[−90°, +90°] with sd 49°, and 82% of disc pixels sit more than 15° off the image
-x axis.
+pinwheel in the centre panel of the geometry figure above. Measured over the disc
+it spans the full [−90°, +90°] with sd 49°, and 82% of disc pixels sit more than
+15° off the image x axis. (A cyclic colormap is correct there rather than
+decorative: the value is an *axis* folded onto [−90°, 90°), so ±90° are the same
+direction and a non-wrapping ramp would invent a seam that is not in the data.)
 
 That is exactly the property that disqualified the cubemap in
 [`JACOBIAN_EXPERIMENTS.md`](JACOBIAN_EXPERIMENTS.md) §1: an axis-aligned block
@@ -113,6 +132,8 @@ Against the baselines on the same bytes:
 | bz2 −9 | 3.05x | — |
 | **codec-360 master path** | **2.62x** | yes (asserted) |
 | zlib −9 | 2.45x | — |
+
+![Lossless on real footage](docs/figures/14_fisheye_lossless.png)
 
 **This is the headline result and it is negative.** On the synthetic harness the
 master path looked competitive with LZMA (58.18x vs 61.72x). On real footage it
@@ -162,7 +183,11 @@ and WS-PSNR (2.13x, 40.49 / 40.10 dB); rotated needs 4. Real texture is close to
 the synthetic Perlin case, which also wanted 3 — the one place the synthetic
 harness turned out to be predictive.
 
-![Proxy path on real footage](docs/figures/13_fisheye_proxy.png)
+![Proxy path on real footage](docs/figures/15_fisheye_proxy.png)
+
+Both arms sit on identical rate — payload bits, side-info bits and compression
+ratio all match to the bit — so the vertical gap between the curves is error
+and nothing else.
 
 ## 4. Temporal redundancy: where the synthetic harness flatters most
 
@@ -180,6 +205,14 @@ frame, so almost nothing differences to exact zero.
 
 That is why temporal differencing is worth **31.2x** on the synthetic sequence
 and **1.16x** here.
+
+![Temporal redundancy](docs/figures/16_fisheye_temporal.png)
+
+The right panel is the part that matters for the codec. It is not just that
+more samples change; it is that they keep changing at every threshold. The
+synthetic curve collapses almost immediately, so the block-skip flag finds
+whole blocks of exact zeros. The real curve has a long tail, and a block needs
+*every* coefficient to be zero before it can be skipped.
 
 **The honest caveat on this section**: these frames are *sampled* from video, not
 consecutive at 60fps, so the inter-frame motion is far larger than a real 60fps
@@ -206,5 +239,5 @@ main limitation of this demo and the first thing to fix if it matters.
 |---|---|
 | `codec360/fisheye.py` | disc fitting, per-pixel solid angles, footprint aspect, principal stretch axis |
 | `codec360/datasets.py` | on-demand FishEye8K loading; nothing is committed |
-| `scripts/run_fisheye_demo.py` | the four sections above, plus figures 12–13 |
+| `scripts/run_fisheye_demo.py` | the four sections above, plus figures 12–16 |
 | `tests/test_fisheye.py` | geometry against closed forms, disc fitting, loader; network tests skip cleanly |
