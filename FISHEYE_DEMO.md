@@ -221,6 +221,83 @@ between these two rows and neither number pins it down. Getting it needs
 genuinely consecutive frames, which this dataset does not contain. That is the
 main limitation of this demo and the first thing to fix if it matters.
 
+## 5. Polar remapping: making the anisotropy tractable costs more than it was worth
+
+§1 concluded that fisheye cannot use anisotropic blocks because its stretch axis
+rotates. There is an obvious way to attack that: resample the disc onto a
+`(radius, azimuth)` grid, where radial becomes one axis and tangential the other
+*everywhere*. The rotation disappears, the anisotropy turns axis-aligned, and
+fisheye becomes the equirect case — the one where this repo's block machinery
+already pays.
+
+This is a genuinely different stage from the pre-warp that
+[`JACOBIAN_EXPERIMENTS.md`](JACOBIAN_EXPERIMENTS.md) §3 rejected. That was a
+same-sample-count row resample, and its own docstring says it could only reach
+the *within-block* variation of the Jacobian, never the *between-axis*
+anisotropy it identified as the larger defect. Polar attacks exactly the part the
+pre-warp could not. The earlier negative result is not evidence against this one.
+
+It still fails, for a reason that turns out to be structural rather than
+incidental.
+
+### A disc cannot be flattened for free
+
+Preserving rim detail needs the full circumference there, `n_φ ≈ 2πR`, and `n_r ≈
+R` radial steps — about **twice** the disc's own pixel count. So polar cannot
+hold both the sample count and the rim resolution:
+
+| grid | samples | vs disc | rim | interpolation ceiling |
+|---|---|---|---|---|
+| matched sample count | 1,074,944 | 1.00x | **0.67x** | **35.99 dB** |
+| full rim resolution | 2,370,368 | 2.20x | 1.00x | 39.25 dB |
+
+Match the rate and the rim is undersampled; keep the rim sharp and you are coding
+2.2x the samples, which is not a matched comparison any more.
+
+### The numbers
+
+Disc-only metrics, no rotation, matched-sample-count grid:
+
+| arm | bits | Mbit | PSNR | WS-PSNR |
+|---|---|---|---|---|
+| cartesian 8×8 (baseline) | 2 | 3.710 | 32.67 | 32.87 |
+| **cartesian 8×8** | **3** | **5.059** | **39.89** | **40.10** |
+| cartesian 8×8 | 4 | 6.408 | 46.51 | 46.73 |
+| cartesian 8×8 | 8 | 11.805 | 71.14 | 71.36 |
+| polar 8×8 | 4 | 5.106 | 35.84 | 36.16 |
+| polar 8×8 | 8 | 9.406 | 35.99 | 36.32 |
+| polar 4×16 | 8 | 9.435 | 35.99 | 36.32 |
+| polar 16×4 | 8 | 9.406 | 35.99 | 36.32 |
+
+The polar arm reaches 35.99 dB and stops. At 4 bits it is already within 0.14 dB
+of its own ceiling; 8 bits buys nothing at all. The Cartesian baseline passes it
+at **3 bits for less rate** than the polar 4-bit point costs, and even the
+2.2x-sample grid ceilings at 39.25 dB — still short.
+
+### The finding is what *didn't* vary
+
+**Block shape made no difference: 8×8, 4×16 and 16×4 land within 0.22 dB of each
+other.** That is the result, and it is sharper than the rate comparison.
+
+The whole point of going polar was to make anisotropic blocks usable. But the
+resampling loss swamps the quantization error so completely that block shape
+stops mattering — the experiment never reaches the regime where the hypothesis
+could be tested at all. The cost of making the anisotropy tractable exceeds
+anything the anisotropy was ever worth.
+
+That is worth stating as a general result, because it is the same shape as the
+pre-warp finding one level up: **where a geometric correction can be expressed as
+geometry it is free and exact; where it has to be expressed as a resampling, it
+costs more than it returns.** Equirect gets anisotropic blocks losslessly because
+its stretch is already axis-aligned. Fisheye and cubemap cannot buy that
+alignment, at any price tested here.
+
+*(Log-polar specifically would be worse still. For an equidistant lens `r = f·θ`
+plain polar is already linear in θ; log-polar spends even more samples near the
+centre, which is where the disc already has the **largest** solid angle per pixel.
+It earns its place for scale/rotation invariance or foveation, not for
+equalizing sampling density on this lens.)*
+
 ## What to take from this
 
 1. **Fisheye is a good projection** — 1.57x sampling non-uniformity, better than
@@ -232,6 +309,9 @@ main limitation of this demo and the first thing to fix if it matters.
 3. **The rotation result replicates on real data.** −2.59 dB, same mechanism.
 4. **Synthetic temporal numbers are the least transferable thing in the repo.**
    1.2% vs 64.5% of samples changing is not a small discrepancy.
+5. **Polar remapping does not rescue the block geometry.** Flattening a disc
+   costs a 36 dB interpolation ceiling, and under it block shape stops mattering
+   entirely — the correction costs more than the distortion did.
 
 ## Files
 
@@ -239,5 +319,6 @@ main limitation of this demo and the first thing to fix if it matters.
 |---|---|
 | `codec360/fisheye.py` | disc fitting, per-pixel solid angles, footprint aspect, principal stretch axis |
 | `codec360/datasets.py` | on-demand FishEye8K loading; nothing is committed |
+| `codec360/proxy/polar.py` | polar remapping, its sample-count cost and its noise floor (proxy-only) |
 | `scripts/run_fisheye_demo.py` | the four sections above, plus figures 12–16 |
 | `tests/test_fisheye.py` | geometry against closed forms, disc fitting, loader; network tests skip cleanly |

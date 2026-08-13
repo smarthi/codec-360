@@ -548,22 +548,51 @@ reports itself unavailable with a reason and everything else still runs.
 
 Ordered by expected value, each with the evidence that suggests it.
 
-1. **Replace the WHT with a DCT or 5/3 wavelet in the master path.** Coder
-   efficiency is 1.000–1.012, so the remaining rate is in the *model*, not the
-   coder. The WHT was chosen for structural symmetry with the proxy path (§3.1),
-   not for compaction, and it is the most likely single source of gain.
+**This ranking was re-ordered once already.** Items 1 and 2 below used to be 2
+and 3, behind the transform swap. Real footage moved them
+([`FISHEYE_DEMO.md`](FISHEYE_DEMO.md) §2): on the synthetic harness the master
+path looked competitive with LZMA, and on real frames it lands 1.55× behind FFV1
+and lossless AV1. The original ranking was made entirely on synthetic evidence,
+which is exactly the kind of thing that harness is worst at.
+
+1. **Spatial prediction in the master path.** The largest measured gap and the
+   only one where a specific missing stage is identified. FFV1 and lossless AV1
+   both run a median/gradient predictor over already-decoded neighbours ahead of
+   their entropy stage; this codec has a block transform and no spatial
+   prediction at all, and trails them by ~1.55× on real footage where it trailed
+   LZMA by only 1.06× on synthetic. Note the attribution is inferred from what
+   those codecs do, not demonstrated — nobody has added a predictor here and
+   watched the gap close, and that experiment is cheap.
 2. **Motion compensation.** LZMA's string matching already beats the temporal
    stage on the translating object (61.72× versus 58.18×), which puts a floor on
-   what a real predictor is worth. The `MotionModel` interface is in place.
-3. **A finer context model.** Contexts cost zero bits (§3.8), so adding
+   what a real predictor is worth. The `MotionModel` interface is in place. Real
+   footage weakens the *measurement* rather than the case: at 64.5% of samples
+   changing between sampled frames versus 1.2% synthetic, neither number pins
+   down the 60fps case.
+3. **Replace the WHT with a DCT or 5/3 wavelet in the master path.** Coder
+   efficiency is 1.000–1.012, so the remaining rate is in the *model*, not the
+   coder. The WHT was chosen for structural symmetry with the proxy path (§3.1),
+   not for compaction. Still worth doing, but it is a refinement of a stage that
+   exists, where items 1 and 2 add stages that do not.
+4. **A finer context model.** Contexts cost zero bits (§3.8), so adding
    neighbour-magnitude or significance context is free in rate. Currently only
    subband level × frame class.
-4. **Face-border padding for the cubemap** (§2.2), worth some part of the
+5. **Face-border padding for the cubemap** (§2.2), worth some part of the
    0.5×–0.1× gap against equirect.
-5. **Single-pass context grouping in the entropy stage.** It currently makes
+6. **Single-pass context grouping in the entropy stage.** It currently makes
    `n_contexts` masked passes over the whole array instead of one. Not a
    bottleneck at prototype resolutions, but it is `8×` more memory traffic than
    necessary.
+
+**Tested and rejected, so it does not get retried.** Polar remapping of a
+fisheye disc, to make its rotating anisotropy axis-aligned and let non-square
+blocks track it ([`FISHEYE_DEMO.md`](FISHEYE_DEMO.md) §5). Flattening a disc
+cannot hold both the sample count and the rim resolution, so it carries a
+35.99 dB interpolation ceiling that the Cartesian baseline beats at 3 bits — and
+under that ceiling block shape stops mattering entirely (8×8, 4×16 and 16×4
+within 0.22 dB). Log-polar would be worse still: for an equidistant lens plain
+polar is already linear in θ, and log-polar spends more samples at the disc
+centre, which already has the largest solid angle per pixel.
 
 ### 6.3 The throughput gap is real
 

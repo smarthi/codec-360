@@ -31,7 +31,8 @@ what it means. Three companions:
   *real* camera footage (FishEye8K, CC BY-NC-SA). Fisheye geometry, and a
   measured check on this file's caveat that synthetic ratios are not a forecast:
   on real frames the master path lands 1.55x behind FFV1/AV1, which says spatial
-  prediction is the missing stage.
+  prediction is the missing stage. Also the polar-remapping experiment, which
+  fails for a structural reason worth knowing.
 - [`JACOBIAN_EXPERIMENTS.md`](JACOBIAN_EXPERIMENTS.md) — three attempts to use
   the projection's own geometry as an *input* to encoding rather than only to
   score results afterwards: anisotropic block shapes (ships, +0.9–3.7%,
@@ -44,7 +45,7 @@ what it means. Three companions:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m pytest tests -q          # 307 tests, ~7s
+.venv/bin/python -m pytest tests -q          # 314 tests, ~8s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
 .venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
 .venv/bin/python scripts/run_jacobian_report.py --figures   # the geometry experiments
@@ -76,6 +77,7 @@ codec360/
     quantizer.py             uniform scalar quantization, three range modes
     allocation.py            solid-angle bit allocation at a matched budget
     prewarp.py               block resampling to a locally isotropic grid (lossy)
+    polar.py                 fisheye disc -> (radius, azimuth) remap (lossy, proxy-only)
     codec.py                 rotate/quantize/reconstruct, (ratio, error) reporting
     analysis.py              the incoherence sweep that explains the results
   baselines/
@@ -85,7 +87,7 @@ scripts/run_report.py            Step 4: everything, end to end
 scripts/make_figures.py          the figures in the docs, all from real runs
 scripts/run_jacobian_report.py   the three geometry experiments, tables + figures
 scripts/run_fisheye_demo.py      both paths on real fisheye footage
-tests/                   307 tests
+tests/                   314 tests
 docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations

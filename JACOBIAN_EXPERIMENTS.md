@@ -409,6 +409,27 @@ the actual lesson here. **Where a geometric correction can be expressed as a
 change of block geometry, it is free and exact; where it has to be expressed as
 a resampling, it costs more than it returns.**
 
+### Follow-up: the between-axis correction was tested, and it also fails
+
+That "not tested" gap is now closed.
+[`FISHEYE_DEMO.md`](FISHEYE_DEMO.md) §5 remaps a fisheye disc onto a
+`(radius, azimuth)` grid, which *does* reach the between-axis anisotropy — it
+makes the radial and tangential stretches axis-aligned everywhere, which is
+precisely what a same-count row resample could not do.
+
+It fails harder, and more informatively. Flattening a disc cannot preserve both
+the sample count and the rim resolution (rim detail needs ~2× the disc's pixels),
+so the matched-budget grid undersamples the rim at 0.67× and carries a **35.99 dB
+interpolation ceiling**. The polar arm reaches that ceiling by 4 bits and stops;
+the Cartesian baseline passes it at 3 bits for *less* rate.
+
+The part worth carrying back here: at that ceiling **block shape stopped
+mattering at all** — 8×8, 4×16 and 16×4 landed within 0.22 dB of each other. The
+resampling loss swamps the quantization error, so the experiment never reaches
+the regime where the axis-alignment hypothesis could be tested. Both experiments
+now say the same thing from opposite directions, which is why the sentence above
+is stated as a general rule rather than a one-off observation.
+
 ---
 
 ## What changed in the codebase

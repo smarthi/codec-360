@@ -19,6 +19,9 @@ Sections:
    WS-PSNR weighted by the *fisheye* solid angles derived in section 1.
 4. Temporal redundancy: real inter-frame statistics against the synthetic
    sequence's, which is where the synthetic harness flatters itself most.
+5. Polar remapping: an attempt to make the fisheye's rotating anisotropy
+   axis-aligned so non-square blocks could track it. It does not work, and the
+   reason is structural.
 
 Data: FishEye8K (Gochoo et al., CVPR 2023 Workshops, arXiv:2305.17449) via the
 Voxel51/fisheye8k mirror. CC BY-NC-SA 4.0 -- non-commercial, share-alike. Frames
@@ -39,7 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from codec360 import datasets, fisheye, metrics, projections, sequence, spherical
 from codec360.baselines import ffmpeg_baselines, ffmpeg_version, generic_baselines
 from codec360.lossless import CodingMode, TemporalMode, roundtrip
-from codec360.proxy import compare_bitwidths, visually_lossless_threshold
+from codec360.proxy import compare_bitwidths, proxy_roundtrip, visually_lossless_threshold
 
 BIT_WIDTHS = (2, 3, 4, 6, 8)
 VISUALLY_LOSSLESS_DB = 40.0
@@ -306,6 +309,98 @@ def section_temporal(frames: np.ndarray) -> None:
     print("  rows, and neither this demo nor the synthetic harness pins it down. Getting")
     print("  that number needs genuinely consecutive frames, which this dataset does not")
     print("  contain -- stated rather than glossed, because it is the main limitation here.")
+
+
+
+# --------------------------------------------------------------------------
+# 5. Polar remapping
+# --------------------------------------------------------------------------
+
+def section_polar(frames: np.ndarray, model: fisheye.FisheyeModel) -> dict:
+    from codec360.proxy.polar import PolarGrid, match_sample_count, from_polar, polar_noise_floor, to_polar
+
+    rule("5. POLAR REMAPPING: making the anisotropy axis-aligned (proxy path only)")
+
+    frame = frames[0].astype(np.float64)
+    mask = fisheye.disc_mask(model)
+    omega = fisheye.pixel_solid_angle(model)
+
+    def disc_metrics(recon):
+        d = (recon - frame)[mask]
+        mse = float(np.mean(d * d))
+        ws = float(np.sum(omega[mask] * d * d) / np.sum(omega[mask]))
+        peak = 255.0 ** 2
+        return (10 * np.log10(peak / mse) if mse > 0 else float("inf"),
+                10 * np.log10(peak / ws) if ws > 0 else float("inf"))
+
+    print()
+    print("  Section 1 said fisheye cannot use anisotropic blocks because its stretch axis")
+    print("  rotates. Resampling the disc to (radius, azimuth) removes the rotation: radial")
+    print("  becomes one axis and tangential the other, everywhere. That would turn fisheye")
+    print("  into the equirect case, where the block machinery already pays. This is that")
+    print("  experiment, and it is a different stage from the pre-warp in")
+    print("  JACOBIAN_EXPERIMENTS.md section 3 -- that one could only reach the within-block")
+    print("  variation; this reaches the between-axis anisotropy it could not.")
+
+    grid = match_sample_count(model)
+    full = PolarGrid(n_r=616, n_phi=3848, model=model)
+
+    sub("the structural cost: a disc cannot be flattened for free")
+    print(f"  {'grid':24s} {'samples':>10s} {'vs disc':>8s} {'rim':>6s} {'ceiling':>9s}")
+    print("  " + "-" * 62)
+    floors = {}
+    for name, g in (("matched sample count", grid), ("full rim resolution", full)):
+        floor = polar_noise_floor(frame, g)
+        floors[name] = 10 * np.log10(255.0 ** 2 / floor)
+        print(f"  {name:24s} {g.n_samples:10d} {g.n_samples / mask.sum():7.2f}x "
+              f"{g.rim_oversampling:5.2f}x {floors[name]:8.2f} dB")
+    print()
+    print("  Preserving rim detail needs ~2*pi*R columns and R rows -- about twice the disc's")
+    print("  own pixel count. Hold the sample count and the rim is undersampled at 0.67x;")
+    print("  keep the rim sharp and you are coding 2.2x the samples, which is not a matched")
+    print("  comparison any more. Either way the interpolation sets a hard ceiling.")
+
+    sub("rate/distortion, measured over the disc only")
+    header = f"  {'arm':30s} {'bits':>5s} {'Mbit':>8s} {'PSNR':>8s} {'WS-PSNR':>9s}"
+    print(header)
+    print("  " + "-" * (len(header) - 2))
+    cartesian = []
+    for bits in BIT_WIDTHS:
+        r = proxy_roundtrip(frame, bits=bits, rotate=False)
+        psnr, ws = disc_metrics(r.reconstruction)
+        cartesian.append((bits, r.coded_bits, psnr, ws))
+        print(f"  {'cartesian 8x8 (baseline)':30s} {bits:5d} {r.coded_bits / 1e6:8.3f} "
+              f"{psnr:8.2f} {ws:9.2f}")
+    print()
+    polar_rows = []
+    for tile, label in (((8, 8), "polar 8x8"), ((4, 16), "polar 4x16"), ((16, 4), "polar 16x4")):
+        for bits in (4, 8):
+            r = proxy_roundtrip(to_polar(frame, grid), bits=bits, rotate=False, tile=tile)
+            psnr, ws = disc_metrics(from_polar(r.reconstruction, grid))
+            polar_rows.append((label, bits, r.coded_bits, psnr, ws))
+            print(f"  {label:30s} {bits:5d} {r.coded_bits / 1e6:8.3f} {psnr:8.2f} {ws:9.2f}")
+
+    ceiling = floors["matched sample count"]
+    best_polar = max(r[3] for r in polar_rows)
+    spread = max(r[3] for r in polar_rows) - min(r[3] for r in polar_rows)
+    beats = [c for c in cartesian if c[2] > best_polar]
+    print()
+    print(f"  The polar arm reaches {best_polar:.2f} dB and stops: at 4 bits it is already")
+    print(f"  within {ceiling - max(r[3] for r in polar_rows if r[1] == 4):.2f} dB of its own "
+          f"{ceiling:.2f} dB ceiling, and 8 bits buys nothing.")
+    if beats:
+        b = min(beats, key=lambda c: c[1])
+        print(f"  The Cartesian baseline passes it at {b[0]} bits ({b[2]:.2f} dB) for "
+              f"{b[1] / 1e6:.3f} Mbit --")
+        print(f"  less rate than the polar 4-bit point costs. Even the 2.2x-sample grid only")
+        print(f"  ceilings at {floors['full rim resolution']:.2f} dB, still short of that.")
+    print()
+    print(f"  And the block shape makes no difference at all: 8x8, 4x16 and 16x4 land within")
+    print(f"  {spread:.2f} dB of each other. That is the real finding. The resampling loss")
+    print("  swamps the quantization error, so the experiment never reaches the regime where")
+    print("  the axis-alignment hypothesis could be tested. Making the anisotropy tractable")
+    print("  costs more than the anisotropy was ever worth.")
+    return {"grid": grid, "floors": floors, "cartesian": cartesian, "polar": polar_rows}
 
 
 # --------------------------------------------------------------------------
@@ -634,6 +729,7 @@ def main() -> int:
     lossless = section_lossless(frames)
     results = section_proxy(frames, weights)
     section_temporal(frames)
+    polar = section_polar(frames, model)
 
     if args.figures:
         make_figures(frames, model, weights, results, lossless, Path(args.out))

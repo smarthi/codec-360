@@ -257,3 +257,92 @@ def test_mixing_cameras_in_one_sequence_is_rejected():
         pytest.skip("these two cameras happen to share a frame size")
     with pytest.raises(ValueError, match="differing shapes"):
         datasets.load_sequence(a + b)
+
+
+# --------------------------------------------------------------------------
+# Polar remapping (proxy path only)
+# --------------------------------------------------------------------------
+
+def test_polar_grid_matches_the_disc_sample_count():
+    """A rate comparison is only meaningful if the sample counts agree."""
+    from codec360.proxy.polar import match_sample_count
+
+    model = _model(radius=200, size=520)
+    grid = match_sample_count(model)
+    disc = int(fisheye.disc_mask(model).sum())
+    assert abs(grid.n_samples / disc - 1.0) < 0.05
+    assert grid.n_r % 8 == 0 and grid.n_phi % 8 == 0
+
+
+def test_matching_the_sample_count_forces_the_rim_to_be_undersampled():
+    """The structural cost of flattening a disc, asserted rather than described.
+
+    Preserving rim detail needs ~2*pi*R columns and R rows, about twice the
+    disc's own pixel count. Hold the sample count and the rim must lose.
+    """
+    from codec360.proxy.polar import match_sample_count
+
+    grid = match_sample_count(_model(radius=300, size=700))
+    assert grid.rim_oversampling < 1.0, grid.rim_oversampling
+    assert grid.radial_oversampling < 1.0, grid.radial_oversampling
+
+
+def test_polar_round_trip_preserves_shape_and_zeroes_the_vignetting():
+    from codec360.proxy.polar import from_polar, match_sample_count, to_polar
+
+    model = _model(radius=200, size=520)
+    grid = match_sample_count(model)
+    img = _synthetic_disc(260.0, 260.0, 200.0, 520, 520).astype(float)
+
+    polar = to_polar(img, grid)
+    assert polar.shape == grid.shape
+    back = from_polar(polar, grid)
+    assert back.shape == img.shape
+    assert np.all(back[~fisheye.disc_mask(model)] == 0.0)
+
+
+def test_polar_noise_floor_is_nonzero_by_construction():
+    """It interpolates, so it loses -- which is exactly why it is proxy-only."""
+    from codec360.proxy.polar import match_sample_count, polar_noise_floor
+
+    model = _model(radius=200, size=520)
+    img = _synthetic_disc(260.0, 260.0, 200.0, 520, 520).astype(float)
+    assert polar_noise_floor(img, match_sample_count(model)) > 0.0
+
+
+def test_polar_noise_floor_falls_as_the_grid_grows():
+    """Confirms the floor is resampling loss and not a coding artefact."""
+    from codec360.proxy.polar import PolarGrid, match_sample_count, polar_noise_floor
+
+    model = _model(radius=200, size=520)
+    img = _synthetic_disc(260.0, 260.0, 200.0, 520, 520).astype(float)
+    matched = polar_noise_floor(img, match_sample_count(model))
+    generous = polar_noise_floor(img, PolarGrid(n_r=208, n_phi=1264, model=model))
+    assert generous < matched
+
+
+def test_polar_rejects_a_mismatched_frame():
+    from codec360.proxy.polar import match_sample_count, to_polar
+
+    grid = match_sample_count(_model(radius=200, size=520))
+    with pytest.raises(ValueError, match="does not match the model"):
+        to_polar(np.zeros((64, 64)), grid)
+
+
+def test_polar_is_never_reachable_from_the_master_path():
+    """Resampling in the master path would silently end bit-exactness."""
+    import importlib
+    import codec360.lossless
+
+    seen, stack = set(), ["codec360.lossless"]
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        module = importlib.import_module(name)
+        for attr in vars(module).values():
+            mod = getattr(attr, "__module__", None) or getattr(attr, "__name__", None)
+            if isinstance(mod, str) and mod.startswith("codec360."):
+                stack.append(mod.rsplit(".", 1)[0] if not mod.startswith("codec360.l") else mod)
+    assert not any("polar" in name or "prewarp" in name for name in seen), sorted(seen)
