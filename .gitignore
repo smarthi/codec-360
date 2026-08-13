@@ -5,3 +5,6 @@ __pycache__/
 *.egg-info/
 out/
 out_*/
+
+# Real-footage figures are derived from CC BY-NC-SA source frames -- not committed.
+docs/figures/1[23]_fisheye_*.png

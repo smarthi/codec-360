@@ -19,7 +19,7 @@ data-loss bug, and a lossless constraint leaking into the proxy path silently ca
 its compression.
 
 **Further reading.** This file is the *results* document — what was measured and
-what it means. Two companions:
+what it means. Three companions:
 
 - [`ALGORITHM.md`](ALGORITHM.md) — full specification of both paths: dataflow,
   normative bitstream syntax, decoder algorithm, and the derivations behind the
@@ -27,6 +27,11 @@ what it means. Two companions:
 - [`DECISIONS.md`](DECISIONS.md) — every non-obvious design choice, the
   alternative it was chosen over, and the measurement that justifies it, plus
   known caveats and the improvements the measurements point at.
+- [`FISHEYE_DEMO.md`](FISHEYE_DEMO.md) — the one part of this repo that runs on
+  *real* camera footage (FishEye8K, CC BY-NC-SA). Fisheye geometry, and a
+  measured check on this file's caveat that synthetic ratios are not a forecast:
+  on real frames the master path lands 1.55x behind FFV1/AV1, which says spatial
+  prediction is the missing stage.
 - [`JACOBIAN_EXPERIMENTS.md`](JACOBIAN_EXPERIMENTS.md) — three attempts to use
   the projection's own geometry as an *input* to encoding rather than only to
   score results afterwards: anisotropic block shapes (ships, +0.9–3.7%,
@@ -39,10 +44,11 @@ what it means. Two companions:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m pytest tests -q          # 281 tests, ~5s
+.venv/bin/python -m pytest tests -q          # 307 tests, ~7s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
 .venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
 .venv/bin/python scripts/run_jacobian_report.py --figures   # the geometry experiments
+.venv/bin/python scripts/run_fisheye_demo.py --figures       # real footage (needs network)
 ```
 
 `run_report.py` takes `--quick` (small, ~3s) or `--full` (1024x512, 60 frames,
@@ -57,6 +63,8 @@ codec360/
   projections.py         equirect + cubemap, exact per-pixel solid angles, density analysis
   sequence.py            static background + moving object, 60fps semantics
   metrics.py             MSE, PSNR, WS-PSNR, incoherence, compression ratio
+  fisheye.py             circular-fisheye geometry: disc fit, solid angles, anisotropy
+  datasets.py            on-demand real FishEye8K frames (optional deps, nothing vendored)
   lossless/              MASTER PATH
     block_geometry.py        Jacobian-derived block shapes per latitude band
     reversible_transform.py  integer-to-integer lifting Walsh-Hadamard
@@ -76,12 +84,14 @@ codec360/
 scripts/run_report.py            Step 4: everything, end to end
 scripts/make_figures.py          the figures in the docs, all from real runs
 scripts/run_jacobian_report.py   the three geometry experiments, tables + figures
-tests/                   281 tests
+scripts/run_fisheye_demo.py      both paths on real fisheye footage
+tests/                   307 tests
 docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
 DECISIONS.md             design choices, their evidence, known caveats
 JACOBIAN_EXPERIMENTS.md  geometry-driven encoding: what worked and what did not
+FISHEYE_DEMO.md          real-footage demo: fisheye geometry and a reality check
 README.md                this file: measured results and what they mean
 ```
 

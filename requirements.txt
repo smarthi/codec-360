@@ -9,6 +9,12 @@ constriction==0.5.0    # range coder for the lossless entropy stage
 pytest==9.1.1
 
 # Optional, not installed by this file:
+#   huggingface_hub + pillow -- only for scripts/run_fisheye_demo.py, which runs
+#   both codec paths on real FishEye8K footage (CC BY-NC-SA 4.0, streamed on
+#   demand, never vendored). Everything else in codec360 is synthetic and needs
+#   no network at all.
+#     pip install huggingface_hub pillow
+#
 #   ffmpeg (system binary) -- enables the FFV1 / lossless-AV1 / lossless-HEVC
 #   baselines in codec360.baselines.ffmpeg_baseline. Without it those comparisons
 #   report themselves as unavailable and everything else still runs.
