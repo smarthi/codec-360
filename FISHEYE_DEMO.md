@@ -20,22 +20,31 @@ sampled from 22 videos. Gochoo et al., CVPR 2023 Workshops
 ([arXiv:2305.17449](https://arxiv.org/abs/2305.17449)), via the
 [`Voxel51/fisheye8k`](https://huggingface.co/datasets/Voxel51/fisheye8k) mirror.
 
-**Licence: CC BY-NC-SA 4.0** — attribution, non-commercial, share-alike. Three
-consequences, enforced rather than noted:
+**Licence: CC BY-NC-SA 4.0** — attribution, non-commercial, share-alike.
+
+**This repository is Apache-2.0, and the two licences do not mix.** Apache
+permits commercial use; the NC clause forbids it. So no dataset content — no
+frame, and nothing derived from a frame — is vendored here, and the boundary is
+enforced by construction rather than by care:
 
 - **No frame is committed to this repository.** Frames stream into the Hugging
   Face cache on demand; the full corpus is 14.4 GB and the demo pulls eight
   files. A share-alike corpus vendored into a permissively-licensed prototype
   would be a licensing problem, not a convenience.
 - **The committed figures reproduce no source pixels.** Every one below is
-  computed from the *fitted lens model* — solid angles from `(cx, cy, R,
-  θ_max)` — or from *aggregate measurements* like compression ratios and PSNR
-  numbers. None of them is a derivative of the imagery, so all of them can be
-  committed and render here. The one figure that genuinely is a derivative,
-  the annotated photograph, is written to `docs/figures/fisheye_frame_local.png`
-  which `.gitignore` excludes; run `--figures` to produce it locally.
-- If you use this repo commercially, this demo is the one part you cannot run
-  against this dataset.
+  computed from the *fitted lens model* — four numbers, `(cx, cy, R, θ_max)` —
+  or from *aggregate measurements* like compression ratios and PSNR values.
+  None is a derivative of the imagery, so all of them ship under Apache-2.0 with
+  the rest of the repo.
+- **The one genuinely derivative figure is not produced at all by default.** An
+  annotated source frame is useful while developing the disc fit, so
+  `--frame-figure` renders it — local only, and `.gitignore` excludes it. It has
+  never been committed in any commit in this repository's history.
+- **The code is Apache-2.0; only the *data* is NC.** Cloning and using this repo
+  commercially is fine. Running *this demo against this dataset* is the one thing
+  that is not, and that is a property of FishEye8K rather than of the code —
+  point `--camera`/`--frames` at any other fisheye source and the restriction
+  goes away.
 
 Three mismatches with what the dataset is usually described as, worth knowing
 before reading any number below:

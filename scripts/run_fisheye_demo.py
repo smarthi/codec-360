@@ -436,7 +436,8 @@ def _finish(ax, *, title=None, xlabel=None, ylabel=None, legend=False):
         ax.legend(fontsize=8.5, frameon=False)
 
 
-def make_figures(frames, model, weights, results, lossless, out_dir: Path) -> None:
+def make_figures(frames, model, weights, results, lossless, out_dir: Path,
+                 want_frame_figure: bool = False) -> None:
     """Write the figures embedded in FISHEYE_DEMO.md.
 
     Licence note, and it decides what goes in which file. Everything here is
@@ -672,7 +673,19 @@ def make_figures(frames, model, weights, results, lossless, out_dir: Path) -> No
     for path in written:
         print(f"    {path}")
 
-    # ---- the one derivative work, kept out of the repo -------------------
+    # ---- the one derivative work, off by default -------------------------
+    # Opt-in rather than automatic. This repository is Apache-2.0 and the source
+    # frames are CC BY-NC-SA 4.0: the two licences do not mix, since Apache
+    # permits commercial use and the NC clause forbids it. Nothing derived from
+    # the imagery may be vendored here, so this figure is not produced unless
+    # asked for, and .gitignore excludes it even then. Everything above is safe
+    # because it plots the fitted model and aggregate measurements, not pixels.
+    if not want_frame_figure:
+        print("\n  frame overlay not rendered (pass --frame-figure to produce it locally;")
+        print("  it is a derivative of CC BY-NC-SA imagery and cannot live in an "
+              "Apache-2.0 repo)")
+        return
+
     fig, ax = plt.subplots(figsize=(6.2, 5.6))
     ax.imshow(frames[0], cmap="gray", vmin=0, vmax=255)
     ax.add_patch(plt.Circle((model.cx, model.cy), model.radius, fill=False,
@@ -687,7 +700,7 @@ def make_figures(frames, model, weights, results, lossless, out_dir: Path) -> No
     local = out_dir / "fisheye_frame_local.png"
     fig.savefig(local, dpi=120)
     plt.close(fig)
-    print(f"\n  not committed (derivative of CC BY-NC-SA imagery): {local}")
+    print(f"\n  LOCAL ONLY, do not commit (derivative of CC BY-NC-SA imagery): {local}")
 
 
 # --------------------------------------------------------------------------
@@ -700,6 +713,11 @@ def main() -> int:
     parser.add_argument("--camera", type=int, default=10, help="camera id (default 10)")
     parser.add_argument("--time-of-day", default="A", choices=("A", "E", "M", "N"))
     parser.add_argument("--figures", action="store_true", help="write figures")
+    parser.add_argument(
+        "--frame-figure", action="store_true",
+        help="also render the annotated source frame. Local only: it is a derivative "
+             "of CC BY-NC-SA imagery and must not be committed to this Apache-2.0 repo.",
+    )
     parser.add_argument("--out", default="docs/figures", help="figure directory")
     args = parser.parse_args()
 
@@ -732,7 +750,8 @@ def main() -> int:
     polar = section_polar(frames, model)
 
     if args.figures:
-        make_figures(frames, model, weights, results, lossless, Path(args.out))
+        make_figures(frames, model, weights, results, lossless, Path(args.out),
+                     want_frame_figure=args.frame_figure)
 
     stats = fisheye.density_stats(model)
     gains = [
