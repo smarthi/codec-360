@@ -6,8 +6,7 @@ __pycache__/
 out/
 out_*/
 
-# Figures that reproduce pixels from CC BY-NC-SA source frames are derivative
-# works and stay out of the repo. The other fisheye figures are computed from the
-# fitted lens model and from aggregate measurements -- no source pixels -- so they
-# are committed and render on GitHub. See FISHEYE_DEMO.md.
-docs/figures/*_local.png
+# docs/figures/17_fisheye_frame.png reproduces pixels from a CC BY-NC-SA source
+# frame and is committed under THAT licence, not this repository's. See
+# docs/figures/CREDITS.md. Every other fisheye figure is computed from the fitted
+# lens model and from aggregate measurements and carries no source pixels.

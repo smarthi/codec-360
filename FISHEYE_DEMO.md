@@ -36,10 +36,12 @@ enforced by construction rather than by care:
   or from *aggregate measurements* like compression ratios and PSNR values.
   None is a derivative of the imagery, so all of them ship under Apache-2.0 with
   the rest of the repo.
-- **The one genuinely derivative figure is not produced at all by default.** An
-  annotated source frame is useful while developing the disc fit, so
-  `--frame-figure` renders it — local only, and `.gitignore` excludes it. It has
-  never been committed in any commit in this repository's history.
+- **The one genuinely derivative figure carries its own licence.** The annotated
+  source frame below reproduces pixels, so it is *not* covered by this
+  repository's licence — it is redistributed under CC BY-NC-SA 4.0, with the
+  credit burned into the image and the carve-out recorded in
+  [`docs/figures/CREDITS.md`](docs/figures/CREDITS.md). Delete it and nothing
+  breaks; `--figures` regenerates it.
 - **The code is Apache-2.0; only the *data* is NC.** Cloning and using this repo
   commercially is fine. Running *this demo against this dataset* is the one thing
   that is not, and that is a property of FishEye8K rather than of the code —
@@ -66,8 +68,24 @@ solid angle per pixel  ∝  sin(θ) / θ
 footprint aspect       =  θ / sin(θ)
 ```
 
-`codec360/fisheye.py` fits the disc from a frame (sub-pixel: 0.68px median
-residual on FishEye8K) and derives both. The result:
+`codec360/fisheye.py` fits the disc from a frame and derives both. The fit is
+sub-pixel — 0.68px median residual — which matters because every number below
+depends on `(cx, cy, R)` being right:
+
+![Fitted disc on a real frame](docs/figures/17_fisheye_frame.png)
+
+*Source frame: FishEye8K (Gochoo et al., CVPR 2023 Workshops,
+[arXiv:2305.17449](https://arxiv.org/abs/2305.17449)), CC BY-NC-SA 4.0. This
+image is not covered by the repository's licence — see
+[`docs/figures/CREDITS.md`](docs/figures/CREDITS.md).*
+
+Note the disc runs off the top and bottom of the frame: it is wider than the
+sensor is tall, so 7.4% of the hemisphere is cropped away before the codec sees
+anything. The burnt-in timestamp in the corner is also why the disc fit has to
+reject outliers — it sits outside the disc and would otherwise drag the fitted
+boundary outward.
+
+The result:
 
 | projection | sampling non-uniformity | worst footprint aspect |
 |---|---|---|
