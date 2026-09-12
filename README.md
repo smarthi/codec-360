@@ -1,8 +1,9 @@
 # codec-360
 
-Prototype of a **dual-path codec** for 360-degree, 60fps spherical video.
+Prototype of a **dual-path codec** for 360-degree, 60fps spherical video, plus
+a third, independent capability built on the same geometry: retrieval.
 
-Two deliverables, not one, serving different purposes and deliberately kept apart:
+Two compression deliverables, serving different purposes and deliberately kept apart:
 
 | | `codec360.lossless` | `codec360.proxy` |
 |---|---|---|
@@ -17,6 +18,11 @@ metrics module. They share no rate/distortion machinery, and a test asserts that
 neither imports the other — a quantizer leaking into the master path is a
 data-loss bug, and a lossless constraint leaking into the proxy path silently caps
 its compression.
+
+`codec360.embeddings` — geometry-aware multi-vector embeddings for retrieval —
+shares the same projections and content generators but is neither a variant of
+nor a dependency of either compression path; a test asserts that too. See
+[§5](#5-retrieval-geometry-aware-multi-vector-embeddings) below.
 
 **Further reading.** This file is the *results* document — what was measured and
 what it means. Three companions:
@@ -45,11 +51,13 @@ what it means. Three companions:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m pytest tests -q          # 314 tests, ~8s
+.venv/bin/python -m pytest tests -q          # 323 tests, ~8s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
 .venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
 .venv/bin/python scripts/run_jacobian_report.py --figures   # the geometry experiments
 .venv/bin/python scripts/run_fisheye_demo.py --figures       # real footage (needs network)
+.venv/bin/python scripts/embeddings_demo.py                 # retrieval demo (Claim 2)
+.venv/bin/python scripts/run_embeddings_report.py --figures # Section 7 simulation
 ```
 
 `run_report.py` takes `--quick` (small, ~3s) or `--full` (1024x512, 60 frames,
@@ -80,6 +88,12 @@ codec360/
     polar.py                 fisheye disc -> (radius, azimuth) remap (lossy, proxy-only)
     codec.py                 rotate/quantize/reconstruct, (ratio, error) reporting
     analysis.py              the incoherence sweep that explains the results
+  embeddings/            RETRIEVAL PATH -- independent of both compression paths
+    encoder.py               pluggable per-patch feature extractor (module 130)
+    regions.py               equal-solid-angle region partitioning (module 140)
+    pooling.py                weighted region pooling + representation (150/160)
+    similarity.py             multi-vector similarity / retrieval engine (170)
+    index.py                  in-memory content index + query interface (180/190)
   baselines/
     ffmpeg_baseline.py       FFV1 / lossless AV1 / lossless HEVC, stubs out if absent
     generic.py               zlib/bz2/lzma sanity floor
@@ -87,7 +101,9 @@ scripts/run_report.py            Step 4: everything, end to end
 scripts/make_figures.py          the figures in the docs, all from real runs
 scripts/run_jacobian_report.py   the three geometry experiments, tables + figures
 scripts/run_fisheye_demo.py      both paths on real fisheye footage
-tests/                   314 tests
+scripts/embeddings_demo.py       retrieval demo: index cubemap, query equirect
+scripts/run_embeddings_report.py Section 7 simulation: region-scheme discrimination margin
+tests/                   323 tests
 docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
@@ -293,6 +309,71 @@ poles by up to 163x; on these frames it runs ~0.3–1.3 dB below plain PSNR.
 
 Budget **3–4 bits/dimension** for editorial proxies of real textured footage, and
 confirm by eye before trusting it.
+
+### 5. Retrieval: geometry-aware multi-vector embeddings
+
+`codec360.embeddings` builds a fixed-size, region-indexed representation of a
+spherical content field: patches are weighted by their **exact** per-pixel
+solid angle (the same `codec360.projections` functions the compression side
+verifies to sum to 4π steradians), pooled into regions of equal solid angle
+rather than equal pixel count, and reduced to `n_lat * n_lon` region vectors.
+Because region membership is a pure function of true `(theta, phi)`, the same
+region index means the same physical wedge of the sphere regardless of which
+projection produced it — which is what lets a cubemap-built representation and
+an equirect-built representation of the same content be compared index-to-index
+without any alignment step (`scripts/embeddings_demo.py`).
+
+**Section 7 simulation.** Does that cross-projection correspondence actually
+buy more discrimination than a naive equal-pixel-count grid over each
+projection's own layout? At a 4×4 region grid, on the repo's three canonical
+content types (`gradient`, `checker`, `perlin` — same generators and naming
+as §2's table), comparing every (equirect, cubemap) pair's same-index cosine
+similarity:
+
+| metric | equal-solid-angle | equal-pixel-count |
+|---|---|---|
+| same-content mean similarity | 0.9998 | 0.9990 |
+| different-content mean similarity | 0.8683 | 0.8657 |
+| discrimination margin | 0.1314 | 0.1333 |
+
+![Embeddings simulation](docs/figures/embeddings-simulation-results.png)
+
+**This does not reproduce the disclosure's earlier ~4.5x margin ratio** (there,
+~0.65 equal-solid-angle vs ~0.14 equal-pixel-count) — measured here, the two
+schemes are statistically indistinguishable (0.99x). The reason is visible in
+the table: `gradient`, `checker`, and `perlin` are so different from each
+other in local patch statistics (mean/std/gradient, from the deliberately
+untrained `ProxyDescriptorEncoder`) that both region schemes already
+discriminate them almost perfectly — the encoder's own signal-class
+sensitivity dominates the margin, leaving no room for the region scheme to
+matter. A follow-up run against five near-duplicate items (same `perlin`
+texture family, different seeds) instead collapsed *both* schemes' margins
+towards zero, meaning `ProxyDescriptorEncoder` cannot tell similar instances
+apart well enough for either scheme's region correspondence to show up as a
+discrimination advantage.
+
+The earlier ~4.5x number was measured with a standalone ad hoc content
+generator (`make_content_field`, five random low-order angular harmonics per
+item — deliberately not reused here per this repo's generator conventions)
+and an independently reimplemented, unverified solid-angle formula; neither
+substitution was expected to be free, but a materially different finding is
+reported rather than adjusted to match. The honest reading: the
+region-correspondence mechanism is real and structurally necessary for
+cross-projection comparison to mean anything at all (§7's demo still retrieves
+the correct item), but this repo's canonical content types and hand-crafted
+encoder are the wrong instrument to size *how much* discrimination margin it
+buys — that needs either content genuinely similar enough to need
+solid-angle-correct pooling to tell apart, or a trained encoder sensitive
+enough to notice.
+
+**What's not here.** Module 115 (multi-axis resampling for axis-invariance)
+carries real prior-art risk against the Spherical CNN / gauge-equivariant
+literature and needs a decision with patent counsel before any implementation
+effort; a trained-encoder benchmark on real (non-synthetic) footage is the
+natural next step but is out of scope for this verification pass; feature
+standardization before similarity scoring (the disclosure's Section 7 used a
+global z-score fit, which it reported as enlarging the margin) is a
+reasonable small addition but was not required to verify correctness here.
 
 ## Design notes
 
