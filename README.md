@@ -51,7 +51,7 @@ what it means. Three companions:
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 
-.venv/bin/python -m pytest tests -q          # 323 tests, ~8s
+.venv/bin/python -m pytest tests -q          # 324 tests, ~8s
 .venv/bin/python scripts/run_report.py       # full report + plots into out/
 .venv/bin/python scripts/make_figures.py     # explanatory figures into docs/figures/
 .venv/bin/python scripts/run_jacobian_report.py --figures   # the geometry experiments
@@ -103,7 +103,7 @@ scripts/run_jacobian_report.py   the three geometry experiments, tables + figure
 scripts/run_fisheye_demo.py      both paths on real fisheye footage
 scripts/embeddings_demo.py       retrieval demo: index cubemap, query equirect
 scripts/run_embeddings_report.py Section 7 simulation: region-scheme discrimination margin
-tests/                   323 tests
+tests/                   324 tests
 docs/figures/            generated, committed so the docs render on GitHub
 
 ALGORITHM.md             full spec: dataflow, bitstream syntax, derivations
